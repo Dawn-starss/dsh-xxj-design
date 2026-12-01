@@ -37,7 +37,7 @@ test('migrations apply once across repeated opens', () => withStore((store, data
     const db = new DatabaseSync(path)
     try {
       const migrations = db.prepare('SELECT version, COUNT(*) AS count FROM schema_migrations GROUP BY version').all()
-      assert.deepEqual(migrations.map(row => ({ ...row })), [{ version: 1, count: 1 }, { version: 2, count: 1 }])
+      assert.deepEqual(migrations.map(row => ({ ...row })), [{ version: 1, count: 1 }, { version: 2, count: 1 }, { version: 3, count: 1 }, { version: 4, count: 1 }, { version: 5, count: 1 }])
       assert.equal(reopened.getLearningSummary().promptRuns, 0)
     } finally { db.close() }
   } finally { reopened.close() }
@@ -51,10 +51,26 @@ test('prompt runs are idempotent by input hash and stable IDs are generated', ()
   assert.equal(store.getLearningSummary().promptRuns, 1)
 }))
 
-test('generation runs are idempotent by id', () => withStore(store => {
-  const first = store.recordGenerationRun({ id: 'generation-1', ...generation })
-  const duplicate = store.recordGenerationRun({ id: 'generation-1', ...generation, status: 'failed', seed: 99 })
-  assert.deepEqual(duplicate, first)
+test('prompt audit metadata round-trips and idempotent writes keep the original audit', () => withStore(store => {
+  const audit = { source: 'local-rules', revision: 1, parentRunId: null, validation: { valid: true }, rating: 0.9 }
+  const first = store.recordPromptRun({ id: 'prompt-audit-1', inputHash: 'hash-audit-1', prompt, model: 'mock', version: 'v1', audit })
+  assert.deepEqual(store.getPromptRun(first.id)?.audit, audit)
+  assert.equal(store.getPromptRun('missing-prompt'), undefined)
+  const duplicate = store.recordPromptRun({ inputHash: 'hash-audit-1', prompt, version: 'v2', audit: { source: 'ai', revision: 2 } })
+  assert.equal(duplicate.id, first.id)
+  assert.deepEqual(store.getPromptRun(first.id)?.audit, audit)
+}))
+
+test('generation runs keep identity while status retries update the original row', () => withStore(store => {
+  const first = store.recordGenerationRun({ id: 'generation-1', ...generation, createdAt: '2026-01-01T00:00:00.000Z' })
+  const failed = store.recordGenerationRun({ id: 'generation-1', ...generation, status: 'failed', seed: 99, updatedAt: '2026-01-01T00:01:00.000Z' })
+  assert.equal(failed.id, first.id)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.seed, first.seed)
+  assert.equal(failed.createdAt, first.createdAt)
+  assert.equal(failed.updatedAt, '2026-01-01T00:01:00.000Z')
+  const retried = store.recordGenerationRun({ id: 'generation-1', ...generation, status: 'completed' })
+  assert.equal(retried.status, 'completed')
   assert.equal(store.getLearningSummary().generationRuns, 1)
 }))
 
@@ -132,7 +148,7 @@ test('summary counts every business table and all record APIs are idempotent', (
   store.recordLearningEvent({ ...event, payload: { title: 'changed' } })
   assert.deepEqual(store.getLearningSummary(), {
     databasePath: join(dataDir, 'product-designer.sqlite'),
-    promptRuns: 1, generationRuns: 1, preferences: 1, appearanceEntries: 1,
+    promptRuns: 1, generationRuns: 1, preferences: 1, appearanceEntries: 3,
     directionChoices: 1, styleFeedback: 1, events: 1,
   })
 }))

@@ -1,6 +1,7 @@
 import { sha256 } from '../core/hash.ts'
 import { assetSpecSchema } from '../core/schemas.ts'
-import type { AssetSpec, CategoryProfile, ProductFacts } from '../core/types.ts'
+import type { AssetSpec, CategoryProfile, ProductFacts, SceneVariant } from '../core/types.ts'
+import { getSceneVariantForRole } from './scenePlan.ts'
 
 export interface PlanAssetsOptions {
   mainCount?: number
@@ -9,10 +10,12 @@ export interface PlanAssetsOptions {
   headline?: string
   subline?: string
   preferredStyleDirectionId?: string
+  sceneVariants?: boolean
 }
 
-function createAssetId(productId: string, role: string): string {
-  return 'asset_' + sha256(productId + ':' + role).slice(0, 20)
+function createAssetId(productId: string, role: string, sceneVariant?: SceneVariant): string {
+  const identity = productId + ':' + role + (sceneVariant ? ':' + sceneVariant.key : '')
+  return 'asset_' + sha256(identity).slice(0, 20)
 }
 
 function copyOptions(options: PlanAssetsOptions): Pick<AssetSpec, 'headline' | 'subline'> {
@@ -40,8 +43,11 @@ export function planAssets(facts: ProductFacts, profile: CategoryProfile, option
   let priority = 0
 
   const add = (role: string, kind: AssetSpec['kind'], width: number, height: number, salesTask: string): void => {
+    const sceneVariant = options.sceneVariants && role !== 'white-background'
+      ? getSceneVariantForRole(role)
+      : undefined
     assets.push(assetSpecSchema.parse({
-      id: createAssetId(facts.productId, role),
+      id: createAssetId(facts.productId, role, sceneVariant),
       kind,
       role,
       salesTask,
@@ -52,6 +58,7 @@ export function planAssets(facts: ProductFacts, profile: CategoryProfile, option
       styleDirectionId: options.preferredStyleDirectionId ?? 'sharp-clean-editorial',
       priority,
       ...(role === 'white-background' ? {} : copy),
+      ...(sceneVariant ? { sceneVariant } : {}),
     }))
     priority += 1
   }

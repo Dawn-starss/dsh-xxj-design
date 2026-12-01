@@ -7,6 +7,7 @@ import type {
   ProviderContext,
   ProviderHealth,
 } from '../core/types.ts'
+import { ProviderGenerationError } from './generationError.ts'
 
 export interface RoutedProviderOptions {
   primary: ImageProvider
@@ -86,14 +87,24 @@ export class RoutedProvider implements ImageProvider {
     reason: string,
     failedAttempts: number,
   ): Promise<GenerationResult> {
-    this.assertBudget(request, failedAttempts + 1)
+    try {
+      this.assertBudget(request, failedAttempts + 1)
+    } catch (error) {
+      throw new ProviderGenerationError(reason + '; fallback was not attempted: ' + errorMessage(error), {
+        attempts: failedAttempts,
+        cloudCalls: 0,
+      })
+    }
     this.callCount += 1
     const fallbackRequest = this.requestFor(this.options.fallback, request)
     let result: GenerationResult
     try {
       result = await this.options.fallback.generate(fallbackRequest, context)
     } catch (error) {
-      throw new Error(reason + '; fallback provider ' + this.options.fallback.id + ' failed: ' + errorMessage(error), { cause: error })
+      throw new ProviderGenerationError(reason + '; fallback provider ' + this.options.fallback.id + ' failed: ' + errorMessage(error), {
+        attempts: failedAttempts + 1,
+        cloudCalls: 0,
+      })
     }
     const merged: GenerationResult = {
       ...result,
@@ -138,7 +149,9 @@ export class RoutedProvider implements ImageProvider {
       return result
     } catch (error) {
       const reason = 'primary provider ' + this.options.primary.id + ' failed: ' + errorMessage(error)
-      if (!(this.options.fallbackEnabled ?? true)) throw new Error(reason, { cause: error })
+      if (!(this.options.fallbackEnabled ?? true)) {
+        throw new ProviderGenerationError(reason, { attempts: 1, cloudCalls: 0 })
+      }
       return this.fallbackResult(request, context, reason, 1)
     }
   }

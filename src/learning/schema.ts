@@ -120,6 +120,65 @@ export const learningMigrations: readonly LearningMigration[] = [
       `)
     },
   },
+  {
+    version: 3,
+    name: 'direction-choice-style-id',
+    up(database) {
+      database.exec('ALTER TABLE direction_choices ADD COLUMN direction_id TEXT')
+    },
+  },
+  {
+    version: 4,
+    name: 'prompt-run-audit',
+    up(database) {
+      database.exec('ALTER TABLE prompt_runs ADD COLUMN audit_json TEXT')
+    },
+  },
+  {
+    version: 5,
+    name: 'prompt-audit-versions-and-generation-attempts',
+    up(database) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS prompt_audit_versions (
+          id TEXT PRIMARY KEY,
+          input_hash TEXT NOT NULL,
+          prompt_run_id TEXT NOT NULL,
+          audit_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (prompt_run_id) REFERENCES prompt_runs(id)
+        );
+        CREATE INDEX IF NOT EXISTS prompt_audit_versions_input_hash_idx
+          ON prompt_audit_versions(input_hash);
+
+        CREATE TABLE IF NOT EXISTS generation_attempts (
+          id TEXT PRIMARY KEY,
+          product_id TEXT NOT NULL,
+          asset_id TEXT NOT NULL,
+          provider_id TEXT NOT NULL,
+          prompt_audit_id TEXT,
+          generation_id TEXT,
+          attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+          status TEXT NOT NULL CHECK (status IN ('completed', 'failed')),
+          usage_json TEXT NOT NULL,
+          error_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (prompt_audit_id) REFERENCES prompt_audit_versions(id)
+        );
+        CREATE INDEX IF NOT EXISTS generation_attempts_asset_id_idx
+          ON generation_attempts(asset_id, attempt_number);
+
+        INSERT OR IGNORE INTO prompt_audit_versions
+          (id, input_hash, prompt_run_id, audit_json, created_at, updated_at)
+        SELECT json_extract(audit_json, '$.id'), input_hash, id, audit_json, created_at, updated_at
+        FROM prompt_runs
+        WHERE json_type(audit_json) = 'object'
+          AND json_type(audit_json, '$.id') = 'text'
+          AND length(json_extract(audit_json, '$.id')) > 0;
+      `)
+    },
+  },
 ]
 
 export function applyLearningSchema(database: DatabaseSync): void {

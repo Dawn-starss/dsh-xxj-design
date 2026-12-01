@@ -156,6 +156,17 @@ export interface PublishPreflightReport {
   logisticsChecks: PreflightCheck[]
 }
 
+export interface SceneVariant {
+  key: string
+  sceneId: 'neutral-studio' | 'warm-linen' | 'cool-stone' | 'soft-lifestyle'
+  sceneDirection: string
+  lightingDirection: string
+  compositionId: 'center' | 'lower-third' | 'rule-of-thirds' | 'lower-right'
+  compositionDirection: string
+  productScale: number
+  denoise: number
+}
+
 export interface AssetSpec {
   id: string
   kind: AssetKind
@@ -168,6 +179,7 @@ export interface AssetSpec {
   subline?: string | undefined
   requiredFacts: string[]
   styleDirectionId?: string | undefined
+  sceneVariant?: SceneVariant | undefined
   priority: number
 }
 
@@ -288,6 +300,8 @@ export interface PromptRunRecord {
   version: string
   createdAt: string
   updatedAt: string
+  /** Optional persistence-ready prompt engineering audit payload. */
+  audit?: unknown
 }
 
 export interface GenerationRunRecord {
@@ -327,6 +341,7 @@ export interface DirectionChoice {
   id: string
   productId: string
   candidateId: string
+  directionId?: string | undefined
   selected: boolean
   feedback?: string | undefined
   createdAt: string

@@ -10,7 +10,8 @@ import type {
   StyleFeedback,
   StylePlanningContext,
 } from '../core/types.ts'
-import type { LearningStore } from './store.ts'
+import type { LearningStore, RecordGenerationAttemptInput } from './store.ts'
+import type { PromptAuditRecord } from '../prompt/types.ts'
 
 export interface PipelineLearningInput {
   store: LearningStore
@@ -20,6 +21,9 @@ export interface PipelineLearningInput {
   prompts: StructuredPrompt[]
   generations: GenerationResult[]
   reviews: ReviewReport[]
+  promptAudits?: PromptAuditRecord[]
+  /** Optional intermediate attempts captured before a final GenerationResult exists. */
+  generationAttempts?: RecordGenerationAttemptInput[]
   sourceHash: string
   createdAt: string
 }
@@ -59,6 +63,16 @@ export function recordPipelineLearning(input: PipelineLearningInput): LearningSu
     if (seenAssetIds.has(asset.id)) throw new Error('Duplicate asset id in learning input: ' + asset.id)
     seenAssetIds.add(asset.id)
   }
+  for (const audit of input.promptAudits ?? []) {
+    input.store.recordPromptRun({
+      id: audit.id, inputHash: audit.inputHash, prompt: audit.prompt,
+      ...(audit.model !== undefined ? { model: audit.model } : {}),
+      version: audit.version, createdAt: audit.createdAt, updatedAt: audit.updatedAt, audit,
+    })
+  }
+  for (const attempt of input.generationAttempts ?? []) {
+    input.store.recordGenerationAttempt(attempt)
+  }
 
   for (const [index, asset] of input.assets.entries()) {
     const prompt = requireAt(input.prompts, index, 'Structured prompt', asset.id)
@@ -66,20 +80,27 @@ export function recordPipelineLearning(input: PipelineLearningInput): LearningSu
     const generation = input.generations.find((item) => item.assetId === asset.id)
     if (!generation) throw new Error('Generation result is missing for asset ' + asset.id)
 
-    const inputHash = sha256(stableJson({
+    const promptAudit = input.promptAudits
+      ?.filter((audit) => audit.assetId === asset.id)
+      .sort((left, right) => left.revision - right.revision)
+      .at(-1)
+    const inputHash = promptAudit?.inputHash ?? sha256(stableJson({
       productId: input.productId,
       assetId: asset.id,
       prompt,
     }))
-    const promptRunId = deterministicId('prompt_run', inputHash)
+    const promptRunId = promptAudit?.id ?? deterministicId('prompt_run', inputHash)
     const promptRun = input.store.recordPromptRun({
       id: promptRunId,
       inputHash,
       prompt,
-      ...(generation.model !== undefined ? { model: generation.model } : {}),
-      version: generation.provenance.promptVersion,
+      ...(promptAudit?.model !== undefined
+        ? { model: promptAudit.model }
+        : generation.model !== undefined ? { model: generation.model } : {}),
+      version: promptAudit?.version ?? generation.provenance.promptVersion,
       createdAt: input.createdAt,
       updatedAt: input.createdAt,
+      ...(promptAudit ? { audit: promptAudit } : {}),
     })
 
     const generationSucceeded = generation.usage.successes > 0 && generation.outputPaths.length > 0
@@ -95,7 +116,6 @@ export function recordPipelineLearning(input: PipelineLearningInput): LearningSu
       model: generation.model ?? null,
       workflowId: generation.workflowId ?? null,
       seed: generation.seed ?? null,
-      status,
     })
     const generationRun = input.store.recordGenerationRun({
       id: generationRunId,
@@ -155,6 +175,17 @@ export function recordPipelineLearning(input: PipelineLearningInput): LearningSu
   return input.store.getLearningSummary()
 }
 
+/**
+ * Persist an intermediate generation attempt (including a failure) with its own usage.
+ * Call this as attempts happen; final generation evidence can still use recordPipelineLearning.
+ */
+export function recordGenerationAttempt(
+  store: LearningStore,
+  input: RecordGenerationAttemptInput,
+): ReturnType<LearningStore['recordGenerationAttempt']> {
+  return store.recordGenerationAttempt(input)
+}
+
 export function getStylePlanningContext(store: LearningStore, categoryId?: string): StylePlanningContext {
   return store.getStylePlanningContext(categoryId)
 }
@@ -165,6 +196,7 @@ export function recordDirectionChoice(
     id?: string | undefined
     productId: string
     candidateId: string
+    directionId?: string | undefined
     selected: boolean
     feedback?: string | undefined
     categoryId?: string | undefined
@@ -178,26 +210,18 @@ export function recordDirectionChoice(
     feedback: input.feedback ?? '',
     categoryId: input.categoryId ?? '',
   })
-  const alreadyRecorded = store.hasDirectionChoice(id)
   const choice = store.recordDirectionChoice({
     id,
     productId: input.productId,
     candidateId: input.candidateId,
+    ...(input.directionId !== undefined ? { directionId: input.directionId } : {}),
     selected: input.selected,
     ...(input.feedback !== undefined ? { feedback: input.feedback } : {}),
     createdAt: now,
     updatedAt: now,
+  }, {
+    preferenceScope: input.categoryId === undefined ? 'global' : 'category:' + input.categoryId,
   })
-  if (choice.selected && !alreadyRecorded) {
-    store.upsertDesignPreference({
-      scope: input.categoryId === undefined ? 'global' : 'category:' + input.categoryId,
-      key: 'style_direction',
-      value: input.candidateId,
-      weightDelta: 1,
-      createdAt: now,
-      updatedAt: now,
-    })
-  }
   return choice
 }
 
@@ -206,6 +230,7 @@ export function recordStyleFeedback(
   input: {
     id?: string | undefined
     assetId: string
+    productId?: string | undefined
     styleId: string
     outcome: StyleFeedback['outcome']
     score?: number | undefined
@@ -217,6 +242,7 @@ export function recordStyleFeedback(
   return store.recordStyleFeedback({
     ...(input.id !== undefined ? { id: input.id } : {}),
     assetId: input.assetId,
+    ...(input.productId !== undefined ? { productId: input.productId } : {}),
     styleId: input.styleId,
     outcome: input.outcome,
     ...(input.score !== undefined ? { score: input.score } : {}),

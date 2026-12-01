@@ -184,6 +184,17 @@ export const categoryProfileSchema = z.object({
   version: nonEmptyString,
 }).strict()
 
+export const sceneVariantSchema = z.object({
+  key: nonEmptyString,
+  sceneId: z.enum(['neutral-studio', 'warm-linen', 'cool-stone', 'soft-lifestyle']),
+  sceneDirection: nonEmptyString,
+  lightingDirection: nonEmptyString,
+  compositionId: z.enum(['center', 'lower-third', 'rule-of-thirds', 'lower-right']),
+  compositionDirection: nonEmptyString,
+  productScale: z.number().min(0).max(1),
+  denoise: z.number().min(0).max(1),
+}).strict()
+
 export const assetSpecSchema = z.object({
   id: nonEmptyString,
   kind: assetKindSchema,
@@ -196,6 +207,7 @@ export const assetSpecSchema = z.object({
   subline: nonEmptyString.optional(),
   requiredFacts: stringList,
   styleDirectionId: nonEmptyString.optional(),
+  sceneVariant: sceneVariantSchema.optional(),
   priority: nonNegativeInt,
 }).strict()
 

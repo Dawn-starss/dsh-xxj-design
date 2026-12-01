@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import test from 'node:test'
 import type { GenerationRequest, GenerationResult, ImageProvider, ProviderCapabilities, ProviderContext, ProviderHealth } from '../src/core/types.ts'
 import { RoutedProvider } from '../src/providers/router.ts'
+import { ProviderGenerationError } from '../src/providers/generationError.ts'
 
 const capabilities: ProviderCapabilities = {
   referenceImages: true,
@@ -167,6 +168,35 @@ test('RoutedProvider caches fallback results so repeated runs do not repeat fail
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('RoutedProvider preserves both failed attempts when primary and fallback fail', async () => {
+  const primary = new StubProvider('comfyui', 'error')
+  const fallback = new StubProvider('sharp', 'error')
+  const router = new RoutedProvider({ primary, fallback })
+  await assert.rejects(router.generate(makeRequest(), {}), (error: unknown) => {
+    assert.ok(error instanceof ProviderGenerationError)
+    assert.deepEqual(error.usage, { attempts: 2, cloudCalls: 0 })
+    assert.match(error.message, /primary provider comfyui failed/)
+    assert.match(error.message, /fallback provider sharp failed/)
+    return true
+  })
+  assert.equal(primary.calls, 1)
+  assert.equal(fallback.calls, 1)
+  assert.equal(router.getCallCount(), 2)
+})
+
+test('RoutedProvider preserves a failed attempt when fallback is disabled', async () => {
+  const primary = new StubProvider('comfyui', 'error')
+  const fallback = new StubProvider('sharp')
+  const router = new RoutedProvider({ primary, fallback, fallbackEnabled: false })
+  await assert.rejects(router.generate(makeRequest(), {}), (error: unknown) => {
+    assert.ok(error instanceof ProviderGenerationError)
+    assert.deepEqual(error.usage, { attempts: 1, cloudCalls: 0 })
+    return true
+  })
+  assert.equal(primary.calls, 1)
+  assert.equal(fallback.calls, 0)
 })
 
 test('RoutedProvider rejects cloud budgets and source uploads', async () => {

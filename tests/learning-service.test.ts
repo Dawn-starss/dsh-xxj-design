@@ -127,6 +127,7 @@ test('selected category direction is returned by the next planning context', asy
     })
     assert.deepEqual(getStylePlanningContext(store, categoryId), firstPlanning)
     assert.equal(store.getLearningSummary().directionChoices, 1)
+    assert.equal(store.getLearningSummary().appearanceEntries, 1)
     assert.equal(getStylePlanningContext(store).preferredStyleDirectionId, undefined)
   })
 })
@@ -148,5 +149,6 @@ test('rejected style feedback lowers an accepted category style out of preferenc
       categoryId,
     })
     assert.notEqual(getStylePlanningContext(store, categoryId).preferredStyleDirectionId, 'warm-editorial')
+    assert.equal(store.getLearningSummary().appearanceEntries, 2)
   })
 })

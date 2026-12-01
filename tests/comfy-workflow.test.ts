@@ -57,6 +57,11 @@ test("limits generation pixels and preserves aspect ratio with even dimensions",
   assert.deepEqual(generationSize(800, 600), {width:800,height:600});
 });
 
+test("supports scene-only 8-pixel dimension alignment without changing the fidelity default", () => {
+  assert.deepEqual(generationSize(886, 1182, 1048576, 8), { width: 880, height: 1176 });
+  assert.deepEqual(generationSize(886, 1182), { width: 886, height: 1182 });
+});
+
 test("rejects invalid dimensions and excessive denoise", async () => {
   assert.throws(() => generationSize(0, 100), /positive integer/);
   assert.throws(() => generationSize(100, 100, 2), /at least 4/);

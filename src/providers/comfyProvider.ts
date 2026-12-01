@@ -4,6 +4,7 @@ import sharp from 'sharp'
 import { sha256 } from '../core/hash.ts'
 import { generationRequestSchema } from '../core/schemas.ts'
 import { buildTextOverlay } from '../render/textLayers.ts'
+import { compositeProductLayer, createSceneCanvas, gradeSceneBackground, type SceneCanvasResult } from '../render/sceneCanvas.ts'
 import {
   buildComfyPrompt,
   generationSize,
@@ -23,6 +24,7 @@ import type {
 export interface ComfyProviderOptions {
   baseUrl?: string | undefined
   workflowPath?: string | undefined
+  sceneWorkflowPath?: string | undefined
   outputDir: string
   requestTimeoutMs?: number | undefined
   pollIntervalMs?: number | undefined
@@ -32,6 +34,19 @@ export interface ComfyProviderOptions {
 }
 
 type JsonObject = Record<string, unknown>
+
+type SceneVariantContract = {
+  key: string
+  sceneId: 'neutral-studio' | 'warm-linen' | 'cool-stone' | 'soft-lifestyle'
+  sceneDirection: string
+  lightingDirection: string
+  compositionId: 'center' | 'lower-third' | 'rule-of-thirds' | 'lower-right'
+  compositionDirection: string
+  productScale: number
+  denoise: number
+}
+
+type SceneAssetSpec = import('../core/types.ts').AssetSpec & { sceneVariant?: SceneVariantContract | undefined }
 
 function object(value: unknown): JsonObject | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -130,7 +145,7 @@ export class ComfyProvider implements ImageProvider {
   readonly capabilities: ProviderCapabilities = {
     referenceImages: true,
     imageToImage: true,
-    maskInpaint: false,
+    maskInpaint: true,
     textRendering: false,
     maxBatch: 1,
     supportedRatios: ['1:1', '4:5', '3:4', '16:9', '9:16'],
@@ -138,6 +153,7 @@ export class ComfyProvider implements ImageProvider {
   }
 
   private callCount = 0
+  private readonly sourceMasks = new Map<string, string>()
   private readonly baseUrl: string
   private readonly outputDir: string
   private readonly requestTimeoutMs: number
@@ -145,6 +161,7 @@ export class ComfyProvider implements ImageProvider {
   private readonly pollTimeoutMs: number
   private readonly fetchImpl: typeof fetch
   private readonly workflowPath: string | undefined
+  private readonly sceneWorkflowPath: string | undefined
   private readonly workflow: string | ComfyWorkflowDefinition | undefined
 
   constructor(options: ComfyProviderOptions) {
@@ -155,6 +172,7 @@ export class ComfyProvider implements ImageProvider {
     this.pollTimeoutMs = positiveTimeout(options.pollTimeoutMs, 120_000, 'pollTimeoutMs')
     this.fetchImpl = options.fetchImpl ?? fetch
     this.workflowPath = options.workflowPath
+    this.sceneWorkflowPath = options.sceneWorkflowPath
     this.workflow = options.workflow
   }
 
@@ -188,9 +206,85 @@ export class ComfyProvider implements ImageProvider {
     return await response.json()
   }
 
-  private async workflowDefinition(): Promise<ComfyWorkflowDefinition> {
+  private async workflowDefinition(useSceneWorkflow: boolean): Promise<ComfyWorkflowDefinition> {
+    if (useSceneWorkflow) {
+      return await loadComfyWorkflow(this.sceneWorkflowPath ?? 'workflows/comfyui/product-scene-variants-v2.json')
+    }
     if (typeof this.workflow === 'object') return this.workflow
     return await loadComfyWorkflow(this.workflow ?? this.workflowPath ?? 'workflows/comfyui/product-fidelity-v1.json')
+  }
+
+  private async uploadImage(path: string, signal?: AbortSignal): Promise<string> {
+    const bytes = await readFile(path)
+    const form = new FormData()
+    form.append('image', new Blob([bytes], { type: imageType(path) }), basename(path))
+    form.append('type', 'input')
+    form.append('overwrite', 'true')
+    const upload = await this.requestJson('/upload/image', { method: 'POST', body: form }, signal) as JsonObject
+    const uploadedName = text(upload.name)
+    if (!uploadedName) throw new Error('ComfyUI upload response did not contain an image name')
+    const subfolder = text(upload.subfolder) ?? ''
+    return subfolder ? subfolder.replace(/\/+$/, '') + '/' + uploadedName : uploadedName
+  }
+
+  private async createSourceMask(sourcePath: string, inputHash: string, assetId: string, signal?: AbortSignal): Promise<string> {
+    const cached = this.sourceMasks.get(inputHash)
+    if (cached) return cached
+    throwIfAborted(signal)
+    const image = await this.uploadImage(sourcePath, signal)
+    const prompt: JsonObject = {
+      '1': { class_type: 'LoadImage', inputs: { image } },
+      '2': {
+        class_type: 'RMBG',
+        inputs: {
+          image: ['1', 0],
+          model: 'RMBG-2.0',
+          process_res: 1024,
+          sensitivity: 1.0,
+          mask_blur: 0,
+          mask_offset: 0,
+          invert_output: false,
+          refine_foreground: false,
+          background: 'Alpha',
+          background_color: '#222222',
+        },
+      },
+      '3': { class_type: 'SaveImage', inputs: { images: ['2', 2], filename_prefix: 'dsh-product-mask' } },
+    }
+    this.callCount += 1
+    const queued = await this.requestJson('/prompt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    }, signal) as JsonObject
+    const promptId = text(queued.prompt_id)
+    if (!promptId) throw new Error('ComfyUI mask prompt response did not contain prompt_id')
+    const deadline = Date.now() + this.pollTimeoutMs
+    let output: { filename: string; subfolder: string; type: string } | undefined
+    while (!output) {
+      throwIfAborted(signal)
+      if (Date.now() >= deadline) throw new Error('ComfyUI mask polling timed out after ' + this.pollTimeoutMs + 'ms')
+      let history: JsonObject
+      try {
+        history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, signal) as JsonObject
+        output = historyOutput(history, promptId)
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
+      }
+      if (!output) await delay(Math.min(this.pollIntervalMs, Math.max(0, deadline - Date.now())), signal)
+    }
+    const query = new URLSearchParams({ filename: output.filename, subfolder: output.subfolder, type: output.type })
+    const maskBytes = await this.withRequest(signal, async (requestSignal) => {
+      const response = await this.fetchImpl(this.baseUrl + '/view?' + query.toString(), { method: 'GET', signal: requestSignal })
+      if (!response.ok) throw await this.responseError(response)
+      return Buffer.from(await response.arrayBuffer())
+    })
+    const assetsDir = resolve(this.outputDir, 'assets')
+    await mkdir(assetsDir, { recursive: true })
+    const maskPath = resolve(assetsDir, assetId + '-source-mask.png')
+    await writeFile(maskPath, maskBytes)
+    this.sourceMasks.set(inputHash, maskPath)
+    return maskPath
   }
 
   async healthcheck(): Promise<ProviderHealth> {
@@ -220,26 +314,55 @@ export class ComfyProvider implements ImageProvider {
     const source = await readFile(sourcePath)
     throwIfAborted(context.signal)
     const inputHash = sha256(source)
-    const workflow = await this.workflowDefinition()
-    const size = generationSize(parsed.assetSpec.width, parsed.assetSpec.height)
-    const form = new FormData()
-    form.append('image', new Blob([source], { type: imageType(sourcePath) }), basename(sourcePath))
-    form.append('type', 'input')
-    form.append('overwrite', 'true')
-
+    const sceneVariant = (parsed.assetSpec as SceneAssetSpec).sceneVariant
+    const useSceneWorkflow = sceneVariant !== undefined
+    const workflow = await this.workflowDefinition(useSceneWorkflow)
+    const size = generationSize(parsed.assetSpec.width, parsed.assetSpec.height, workflow.meta.maxGenerationPixels, workflow.meta.dimensionAlignment ?? 2)
     this.callCount += 1
-    const upload = await this.requestJson('/upload/image', { method: 'POST', body: form }, context.signal) as JsonObject
-    const uploadedName = text(upload.name)
-    if (!uploadedName) throw new Error('ComfyUI upload response did not contain an image name')
-    const subfolder = text(upload.subfolder) ?? ''
-    const image = subfolder ? subfolder.replace(/\/+$/, '') + '/' + uploadedName : uploadedName
+    let sceneCanvas: SceneCanvasResult | undefined
+    let image: string
+    let mask: string | undefined
+    if (sceneVariant) {
+      const sourceMaskPath = await this.createSourceMask(sourcePath, inputHash, assetId, context.signal)
+      sceneCanvas = await createSceneCanvas({
+        sourcePath,
+        maskPath: sourceMaskPath,
+        outputDir: resolve(this.outputDir, 'assets'),
+        assetSpec: parsed.assetSpec,
+        width: size.width,
+        height: size.height,
+      })
+      throwIfAborted(context.signal)
+      image = await this.uploadImage(sceneCanvas.imagePath, context.signal)
+      mask = await this.uploadImage(sceneCanvas.maskPath, context.signal)
+    } else {
+      image = await this.uploadImage(sourcePath, context.signal)
+    }
+
     // The scene model must not render copy: all headline/subline pixels are added locally below.
-    const positive = [
+    const positive = sceneVariant ? [
+      parsed.prompt.sceneBrief,
+      parsed.prompt.lightingBrief,
+      parsed.prompt.compositionBrief,
+      'Bright high-key airy background only; keep the protected product placeholder bright. Do not render plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
+      'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
+    ].join(' ') : [
       parsed.prompt.positivePrompt.replace(/；用户文案：[^。]*/g, '').replace(/；副文案：[^。]*/g, ''),
       ...parsed.prompt.subjectLocks,
       'Do not render any text, letters, numbers, logo, watermark or price.',
     ].join('；')
-    const negative = [parsed.prompt.negativePrompt, ...parsed.prompt.textExclusion, 'text', 'letters', 'logo', 'watermark'].join('，')
+    const sceneNegative = /[\u3400-\u9fff]/.test(parsed.prompt.negativePrompt)
+      ? 'low quality, blurry, underexposed'
+      : parsed.prompt.negativePrompt
+    const negative = sceneVariant
+      ? [
+        sceneNegative,
+        'text', 'letters', 'logo', 'watermark',
+        'extra product', 'duplicate product', 'altered product', 'changed pattern', 'distorted pattern',
+        'plant', 'branch', 'leaf', 'feather', 'stone', 'pedestal', 'vase', 'bouquet', 'dried flowers', 'decorative object', 'extra object',
+        'dark', 'gloomy', 'murky', 'depressing', 'underexposed',
+      ].join(', ')
+      : [parsed.prompt.negativePrompt, ...parsed.prompt.textExclusion, 'text', 'letters', 'logo', 'watermark'].join('，')
     const input: ComfyWorkflowInput = {
       image,
       positive,
@@ -247,6 +370,8 @@ export class ComfyProvider implements ImageProvider {
       seed: parsed.seed ?? 1,
       width: size.width,
       height: size.height,
+      ...(mask === undefined ? {} : { mask }),
+      ...(sceneVariant ? { denoise: sceneVariant.denoise } : {}),
     }
     const prompt = buildComfyPrompt(workflow, input)
     const queued = await this.requestJson('/prompt', {
@@ -285,6 +410,13 @@ export class ComfyProvider implements ImageProvider {
     const scenePath = resolve(assetsDir, assetId + '-scene.png')
     const outputPath = resolve(assetsDir, assetId + '.png')
     await writeFile(scenePath, scene)
+    const gradedScenePath = sceneVariant ? await gradeSceneBackground({ scenePath, sceneId: sceneVariant.sceneId }) : scenePath
+    let textSourcePath = gradedScenePath
+    if (sceneCanvas) {
+      const composedPath = resolve(assetsDir, assetId + '-composed.png')
+      await compositeProductLayer({ scenePath: gradedScenePath, productLayerPath: sceneCanvas.productLayerPath, outputPath: composedPath })
+      textSourcePath = composedPath
+    }
     const overlay = buildTextOverlay({
       width: parsed.assetSpec.width,
       height: parsed.assetSpec.height,
@@ -292,7 +424,7 @@ export class ComfyProvider implements ImageProvider {
       ...(parsed.assetSpec.headline === undefined ? {} : { headline: parsed.assetSpec.headline }),
       ...(parsed.assetSpec.subline === undefined ? {} : { subline: parsed.assetSpec.subline }),
     })
-    await sharp(scene)
+    await sharp(textSourcePath)
       .resize(parsed.assetSpec.width, parsed.assetSpec.height, { fit: 'cover', position: 'attention' })
       .composite([{ input: overlay }])
       .png()
@@ -301,15 +433,18 @@ export class ComfyProvider implements ImageProvider {
     return {
       assetId,
       providerId: this.id,
-      workflowId: 'product-fidelity-v1',
+      workflowId: workflow.meta.id,
       seed: parsed.seed ?? 1,
       outputPaths: [outputPath],
       editableLayers: ['headline', 'subline'],
       usage: { attempts: 1, successes: 1, cloudCalls: 0 },
-      warnings: ['headline/subline 由本地 Sharp 后处理叠加；ComfyUI 仅生成无字场景图。'],
+      warnings: [
+        'headline/subline 由本地 Sharp 后处理叠加；ComfyUI 仅生成无字场景图。',
+        ...(sceneCanvas ? ['场景蒙版白区覆盖率 ' + (sceneCanvas.maskCoverage * 100).toFixed(2) + '%；商品层已按 RMBG 商品蒙版在本地精确回贴。'] : []),
+      ],
       provenance: {
         inputHashes: [inputHash],
-        promptVersion: 'product-fidelity-v1',
+        promptVersion: workflow.meta.id,
         createdAt: (context.now?.() ?? new Date()).toISOString(),
       },
     }

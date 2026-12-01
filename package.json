@@ -3,13 +3,41 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tools": {
+      "types": "./dist/tools/index.d.ts",
+      "import": "./dist/tools/index.js"
+    },
+    "./collection": {
+      "types": "./dist/collection/index.d.ts",
+      "import": "./dist/collection/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "description": "商品页设计师 Agent 核心脚手架：本地优先、Provider 中立、零真实 API 默认。",
+  "files": [
+    "dist/",
+    "README.md",
+    "SKILL.md",
+    "workflows/",
+    "fixtures/"
+  ],
   "scripts": {
     "test": "tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
     "check": "npm run typecheck && npm test",
-    "cli": "tsx src/cli.ts"
+    "cli": "tsx src/cli.ts",
+    "fidelity": "tsx scripts/comfy-fidelity-regression.ts",
+    "scene": "tsx scripts/comfy-scene-variants.ts",
+    "collection": "tsx scripts/collection.ts",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "sharp": "^0.34.5",

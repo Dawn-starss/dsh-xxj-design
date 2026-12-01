@@ -3,7 +3,10 @@ import { parseArgs } from 'node:util'
 import { runSharpPipeline } from './agent/orchestrator.ts'
 import type { SharpPipelineInput } from './agent/orchestrator.ts'
 import { publishInputFileSchema } from './core/schemas.ts'
-import { analyzeProductImage } from './product/imageAnalysis.ts'
+import { analyzeProductImage, toProductFacts } from './product/imageAnalysis.ts'
+import { getCategoryProfile } from './category/profile.ts'
+import { buildSalesStrategy } from './strategy/salesStrategy.ts'
+import { buildDirectionCandidates } from './strategy/directionCandidates.ts'
 
 const { values } = parseArgs({
   options: {
@@ -20,14 +23,23 @@ const { values } = parseArgs({
     database: { type: 'string' },
     'no-learning': { type: 'boolean' },
     'direction-choice': { type: 'string' },
+    'title-candidate': { type: 'string' },
+    'selling-point-candidate': { type: 'string' },
+    'require-direction-choice': { type: 'boolean' },
     'style-feedback': { type: 'string' },
     provider: { type: 'string' },
+    mode: { type: 'string' },
+    'refine-asset': { type: 'string' },
     'comfyui-url': { type: 'string' },
     'comfyui-workflow': { type: 'string' },
+    'scene-workflow': { type: 'string' },
+    'scene-variants': { type: 'boolean' },
     'provider-timeout-ms': { type: 'string' },
     'provider-poll-interval-ms': { type: 'string' },
     'provider-poll-timeout-ms': { type: 'string' },
     'no-fallback': { type: 'boolean' },
+    'batch-concurrency': { type: 'string' },
+    'batch-stop-on-error': { type: 'boolean' },
     analyze: { type: 'boolean' },
   },
 })
@@ -76,6 +88,12 @@ function parseStyleFeedback(value: string | undefined): SharpPipelineInput['styl
   }
 }
 
+function parsePipelineMode(value: string | undefined): NonNullable<SharpPipelineInput['mode']> {
+  if (value === undefined) return 'production'
+  if (value === 'explore' || value === 'production' || value === 'refine') return value
+  throw new Error('--mode must be explore, production, or refine')
+}
+
 function parseProviderMode(value: string | undefined): SharpPipelineInput['providerMode'] {
   if (value === undefined) return 'sharp'
   if (value === 'sharp' || value === 'comfyui' || value === 'auto') return value
@@ -91,13 +109,19 @@ function parsePositiveInteger(value: string | undefined, name: string): number |
 
 const image = typeof values.image === 'string' ? values.image : undefined
 if (!image) {
-  console.error('Usage: npm run cli -- --image <path> [--category <id>] --out <dir> [--provider sharp|comfyui|auto] [--comfyui-url <url>] [--publish-input <publish.json>] [--headline <text>] [--subline <text>]')
+  console.error('Usage: npm run cli -- --image <path> [--category <id>] --out <dir> [--provider sharp|comfyui|auto] [--mode explore|production|refine] [--refine-asset <id>] [--comfyui-url <url>] [--comfyui-workflow <path>] [--scene-variants] [--scene-workflow <path>] [--publish-input <publish.json>] [--headline <text>] [--subline <text>] [--direction-choice <json>] [--title-candidate <id>] [--selling-point-candidate <id>] [--require-direction-choice] [--batch-concurrency N] [--batch-stop-on-error]')
   console.error('       npm run cli -- --image <path> --analyze')
   process.exitCode = 1
 } else if (values.analyze) {
   try {
-    const analysis = await analyzeProductImage({ imagePath: image })
-    console.log(JSON.stringify(analysis, null, 2))
+    const analysis = await analyzeProductImage({ imagePath: image, ...(typeof values.product === 'string' ? { productId: values.product } : {}) })
+    const facts = toProductFacts(analysis, typeof values.product === 'string' ? values.product : undefined)
+    const profile = getCategoryProfile(typeof values.category === 'string' ? values.category : undefined)
+    console.log(JSON.stringify({
+      analysis,
+      salesStrategy: buildSalesStrategy(facts, profile),
+      directionCandidates: buildDirectionCandidates(facts, profile),
+    }, null, 2))
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error))
     process.exitCode = 1
@@ -115,10 +139,15 @@ if (!image) {
       const publishInput = publishInputPath
         ? publishInputFileSchema.parse(JSON.parse(await readFile(publishInputPath, 'utf8')))
         : undefined
-      const providerMode = parseProviderMode(typeof values.provider === 'string' ? values.provider : undefined)
+      const mode = parsePipelineMode(typeof values.mode === 'string' ? values.mode : undefined)
+      const refineAssetId = typeof values['refine-asset'] === 'string' ? values['refine-asset'] : undefined
+      const providerMode = values['scene-variants'] && typeof values.provider !== 'string'
+        ? 'auto'
+        : parseProviderMode(typeof values.provider === 'string' ? values.provider : undefined)
       const providerRequestTimeoutMs = parsePositiveInteger(typeof values['provider-timeout-ms'] === 'string' ? values['provider-timeout-ms'] : undefined, '--provider-timeout-ms')
       const providerPollIntervalMs = parsePositiveInteger(typeof values['provider-poll-interval-ms'] === 'string' ? values['provider-poll-interval-ms'] : undefined, '--provider-poll-interval-ms')
       const providerPollTimeoutMs = parsePositiveInteger(typeof values['provider-poll-timeout-ms'] === 'string' ? values['provider-poll-timeout-ms'] : undefined, '--provider-poll-timeout-ms')
+      const batchConcurrency = parsePositiveInteger(typeof values['batch-concurrency'] === 'string' ? values['batch-concurrency'] : undefined, '--batch-concurrency')
       const directionChoice = parseDirectionChoice(typeof values['direction-choice'] === 'string' ? values['direction-choice'] : undefined)
       const styleFeedback = parseStyleFeedback(typeof values['style-feedback'] === 'string' ? values['style-feedback'] : undefined)
       const result = await runSharpPipeline({
@@ -131,32 +160,62 @@ if (!image) {
         ...(mainCount !== undefined ? { mainCount } : {}),
         ...(detailCount !== undefined ? { detailCount } : {}),
         providerMode,
+        mode,
+        ...(refineAssetId ? { refineAssetId } : {}),
         ...(typeof values['comfyui-url'] === 'string' ? { comfyuiUrl: values['comfyui-url'] } : {}),
         ...(typeof values['comfyui-workflow'] === 'string' ? { comfyuiWorkflowPath: values['comfyui-workflow'] } : {}),
+        ...(typeof values['scene-workflow'] === 'string' ? { sceneWorkflowPath: values['scene-workflow'] } : {}),
+        ...(values['scene-variants'] ? { sceneVariants: true } : {}),
         ...(providerRequestTimeoutMs !== undefined ? { providerRequestTimeoutMs } : {}),
         ...(providerPollIntervalMs !== undefined ? { providerPollIntervalMs } : {}),
         ...(providerPollTimeoutMs !== undefined ? { providerPollTimeoutMs } : {}),
-        ...(values['no-fallback'] ? { fallbackToSharp: false } : {}),
+        ...(values['no-fallback'] || values['scene-variants'] ? { fallbackToSharp: false } : {}),
         ...(publishInput ? { publishInput } : {}),
         ...(typeof values['data-dir'] === 'string' ? { dataDir: values['data-dir'] } : {}),
         ...(typeof values.database === 'string' ? { databasePath: values.database } : {}),
         ...(values['no-learning'] ? { learningEnabled: false } : {}),
         ...(directionChoice ? { directionChoice } : {}),
+        ...(typeof values['title-candidate'] === 'string' ? { titleCandidateId: values['title-candidate'] } : {}),
+        ...(typeof values['selling-point-candidate'] === 'string' ? { sellingPointCandidateId: values['selling-point-candidate'] } : {}),
+        ...(values['require-direction-choice'] ? { requireDirectionChoice: true } : {}),
         ...(styleFeedback ? { styleFeedback } : {}),
+        ...(batchConcurrency !== undefined || values['batch-stop-on-error'] ? {
+          batchGeneration: {
+            ...(batchConcurrency !== undefined ? { concurrency: batchConcurrency } : {}),
+            ...(values['batch-stop-on-error'] ? { stopOnError: true } : {}),
+          },
+        } : {}),
       })
       const failed = result.reviews.filter((review) => review.status === 'failed').length
       console.log(JSON.stringify({
         outputDir: result.outputDir,
+        mode: result.mode,
+        state: result.state,
+        awaitingUserSelection: result.awaitingUserSelection,
+        nextActions: result.nextActions,
+        ...(result.refineAssetId ? { refineAssetId: result.refineAssetId } : {}),
+        ...(result.mode === 'explore' ? {
+          salesStrategy: result.salesStrategy,
+          directionCandidates: result.directionCandidates,
+        } : {}),
         category: result.categoryProfile.categoryId,
         assetCount: result.assets.length,
         reviewPassed: result.reviews.filter((review) => review.status === 'passed').length,
         reviewFailed: failed,
         providerMode: result.providerMode,
+        sceneVariants: values['scene-variants'] ?? false,
         attempts: result.usage.attempts,
         successes: result.usage.successes,
         cloudCalls: result.usage.cloudCalls,
         providerCalls: result.usage.providerCalls,
         stylePlanningContext: result.stylePlanningContext,
+        directionSelectionStatus: result.directionSelectionStatus,
+        directionCandidateCount: result.directionCandidates.candidates.length,
+        titleCandidateCount: result.salesStrategy.titleCandidates.length,
+        sellingPointCandidateCount: result.salesStrategy.sellingPointCandidates.length,
+        selectedDirectionId: result.selectedDirection?.directionId,
+        selectedTitle: result.selectedTitle?.text,
+        selectedSellingPoint: result.selectedSellingPoint?.body,
         learning: result.learning,
         publishPreflight: {
           status: result.publishPreflight.status,
