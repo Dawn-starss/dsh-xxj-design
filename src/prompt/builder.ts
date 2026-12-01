@@ -1,0 +1,70 @@
+import { structuredPromptSchema } from '../core/schemas.ts'
+import type { AssetSpec, CategoryProfile, ProductFacts, StructuredPrompt } from '../core/types.ts'
+
+function unique(values: string[]): string[] {
+  return [...new Set(values.filter((value) => value.trim().length > 0))]
+}
+
+function sceneForRole(role: string): string {
+  if (role === 'white-background') return '纯白画布，商品完整居中，保留上传原图的商品像素，不抠图、不重绘'
+  if (role === 'main-portrait') return '纵向编辑式主图，上方保留标题安全区，商品居中偏下，背景为中性浅色摄影台'
+  if (role === 'detail-story') return '编辑式详情首屏，上方标题区、中部原图展示、下方仅呈现已确认事实'
+  if (role === 'selling-point') return '单卖点主图，商品完整可见，仅使用用户确认的文案'
+  return '干净浅色摄影台与柔和阴影，商品完整可见，上方保留标题安全区'
+}
+
+export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts, profile: CategoryProfile): StructuredPrompt {
+  const confirmedFacts = facts.facts.filter((item) => item.source !== 'inferred' && item.confidence !== 'low')
+  const subjectLocks = unique([
+    '商品像素必须来自上传原图，不抠图、不重绘、不改变商品形态与颜色',
+    ...confirmedFacts.map((item) => item.key + ': ' + item.value),
+  ])
+  const colorFact = facts.facts.find((item) => item.key === 'image.dominant_colors')
+  const colorBrief = colorFact ? '画面主色参考 ' + colorFact.value + '；背景使用中性浅色，不覆盖商品本身颜色' : '画面使用中性浅色，不覆盖商品本身颜色'
+  const sceneBrief = sceneForRole(assetSpec.role)
+  const compositionBrief = '商品完整可见，安全边距至少 5%，文字不遮挡商品；输出尺寸 ' + assetSpec.width + '×' + assetSpec.height
+  const lightingBrief = '保持上传原图的光照、色温与阴影方向，不额外虚构摄影棚效果'
+  const textExclusion = unique([
+    ...profile.prohibitedClaims,
+    ...facts.forbiddenClaims,
+    '未确认材质',
+    '未确认工艺',
+    '未确认尺寸',
+    '未确认功能',
+    'logo',
+    '二维码',
+    '联系方式',
+  ])
+  const highConfidenceCount = confirmedFacts.filter((item) => item.confidence === 'high').length
+  const confidence = Math.max(0.55, Math.min(0.95, 0.7 + highConfidenceCount * 0.04 - facts.uncertainties.length * 0.015))
+  const headline = assetSpec.headline ? '；用户文案：' + assetSpec.headline : ''
+  const subline = assetSpec.subline ? '；副文案：' + assetSpec.subline : ''
+  const positivePrompt = [
+    '以上传原图为唯一商品视觉来源制作 ' + assetSpec.role + '。',
+    sceneBrief + '。',
+    compositionBrief + '；' + colorBrief + '；' + lightingBrief + '。',
+    '仅添加已确认事实与用户提供文案' + headline + subline + '。',
+  ].join('')
+  const negativePrompt = [
+    '不要改变商品形态、颜色、材质与细节。',
+    '不要添加未确认的 logo、文字、认证、价格、销量、功能或促销。',
+    '不要虚构材质、工艺、尺寸或使用效果。',
+    '不要生成额外商品，不要低分辨率模糊，不要让文字遮挡商品。',
+  ].join('')
+
+  return structuredPromptSchema.parse({
+    positivePrompt,
+    negativePrompt,
+    subjectLocks,
+    sceneBrief,
+    lightingBrief,
+    compositionBrief,
+    colorBrief,
+    controlHints: ['原图优先', 'local-only', 'no-cutout', 'fact-lock', 'text-safe-area'],
+    textExclusion,
+    uncertaintyFlags: facts.uncertainties,
+    workflowRoute: 'sharp-layout',
+    confidence,
+    reasoningSummary: '基于本地像素事实与类目平台约束生成确定性 Sharp 排版提示词；未调用视觉模型，未推断商品事实。',
+  })
+}

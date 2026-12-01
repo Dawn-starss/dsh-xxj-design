@@ -1,0 +1,23 @@
+{
+  "name": "dsh-xxj-design",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "商品页设计师 Agent 核心脚手架：本地优先、Provider 中立、零真实 API 默认。",
+  "scripts": {
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "cli": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "sharp": "^0.34.5",
+    "zod": "4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3"
+  }
+}
