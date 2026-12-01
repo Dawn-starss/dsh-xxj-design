@@ -3,11 +3,13 @@ import { resolve } from 'node:path'
 import { getCategoryProfile } from '../category/profile.ts'
 import { sha256 } from '../core/hash.ts'
 import { publishInputFileSchema } from '../core/schemas.ts'
-import type { AssetSpec, AttributeCandidate, CategoryProfile, GenerationRequest, GenerationResult, LearningSummary, ProductFacts, PublishInputFile, PublishPreflightReport, ReviewReport, SkuClassification, StructuredPrompt, StylePlanningContext } from '../core/types.ts'
+import type { AssetSpec, AttributeCandidate, CategoryProfile, GenerationRequest, GenerationResult, ImageProvider, LearningSummary, ProductFacts, PublishInputFile, PublishPreflightReport, ReviewReport, SkuClassification, StructuredPrompt, StylePlanningContext } from '../core/types.ts'
 import { openLearningStore } from '../learning/store.ts'
 import { getStylePlanningContext, recordDirectionChoice, recordPipelineLearning, recordStyleFeedback } from '../learning/service.ts'
 import { buildStructuredPrompt } from '../prompt/builder.ts'
 import { SharpProvider } from '../providers/sharpProvider.ts'
+import { ComfyProvider } from '../providers/comfyProvider.ts'
+import { RoutedProvider } from '../providers/router.ts'
 import { analyzeProductImage, toProductFacts } from '../product/imageAnalysis.ts'
 import { reviewAsset } from '../review/rules.ts'
 import { buildAttributeCandidates, confirmAttributes } from '../publish/attributes.ts'
@@ -15,6 +17,9 @@ import { buildPublishPreflight } from '../publish/preflight.ts'
 import { persistPublishPreflight } from '../publish/preflightStore.ts'
 import { buildSkuClassifications } from '../publish/skuClassification.ts'
 import { planAssets } from '../strategy/assetPlanner.ts'
+
+export type ProviderMode = 'sharp' | 'comfyui' | 'auto'
+type CountedProvider = ImageProvider & { getCallCount(): number }
 
 export interface SharpPipelineInput {
   imagePath: string
@@ -26,6 +31,13 @@ export interface SharpPipelineInput {
   mainCount?: number
   detailCount?: number
   includeWhiteBackground?: boolean
+  providerMode?: ProviderMode | undefined
+  comfyuiUrl?: string | undefined
+  comfyuiWorkflowPath?: string | undefined
+  providerRequestTimeoutMs?: number | undefined
+  providerPollIntervalMs?: number | undefined
+  providerPollTimeoutMs?: number | undefined
+  fallbackToSharp?: boolean | undefined
   publishInput?: PublishInputFile
   dataDir?: string
   databasePath?: string
@@ -58,6 +70,7 @@ export interface SharpPipelineResult {
   learning: LearningSummary
   outputDir: string
   createdAt: string
+  providerMode: ProviderMode
   usage: {
     attempts: number
     successes: number
@@ -123,7 +136,23 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
         : {}),
     })
     await mkdir(outputDir, { recursive: true })
-    const provider = new SharpProvider({ outputDir })
+    const providerMode = input.providerMode ?? 'sharp'
+    const sharpProvider = new SharpProvider({ outputDir })
+    const fallbackEnabled = input.fallbackToSharp ?? true
+    const provider: CountedProvider = providerMode === 'sharp'
+      ? sharpProvider
+      : new RoutedProvider({
+          primary: new ComfyProvider({
+            outputDir,
+            ...(input.comfyuiUrl ? { baseUrl: input.comfyuiUrl } : {}),
+            ...(input.comfyuiWorkflowPath ? { workflowPath: input.comfyuiWorkflowPath } : {}),
+            ...(input.providerRequestTimeoutMs !== undefined ? { requestTimeoutMs: input.providerRequestTimeoutMs } : {}),
+            ...(input.providerPollIntervalMs !== undefined ? { pollIntervalMs: input.providerPollIntervalMs } : {}),
+            ...(input.providerPollTimeoutMs !== undefined ? { pollTimeoutMs: input.providerPollTimeoutMs } : {}),
+          }),
+          fallback: sharpProvider,
+          fallbackEnabled,
+        })
     const prompts: StructuredPrompt[] = []
     const generations: GenerationResult[] = []
     const reviews: ReviewReport[] = []
@@ -132,12 +161,13 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     for (const asset of assets) {
       const prompt = buildStructuredPrompt(asset, productFacts, categoryProfile)
       const request: GenerationRequest = {
-        idempotencyKey: 'sharp_' + sha256(JSON.stringify({ assetId: asset.id, prompt, sourceHash })).slice(0, 32),
+        idempotencyKey: (providerMode === 'sharp' ? 'sharp_' : 'routed_') + sha256(JSON.stringify({ assetId: asset.id, prompt, sourceHash })).slice(0, 32),
         assetSpec: asset,
         sourceImages: [imagePath],
         prompt,
         providerId: provider.id,
-        budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: assets.length },
+        ...(providerMode !== 'sharp' ? { workflowId: 'product-fidelity-v1' } : {}),
+        budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: providerMode !== 'sharp' && fallbackEnabled ? 2 : 1 },
         privacy: { allowUpload: false },
       }
       const generation = await provider.generate(request, {})
@@ -208,7 +238,8 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     }
     const learning = store ? store.getLearningSummary() : emptyLearningSummary()
     const manifest = {
-      schemaVersion: 3,
+      schemaVersion: 4,
+      providerMode,
       productFacts,
       categoryProfile,
       assets,
@@ -245,6 +276,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
       learning,
       outputDir,
       createdAt,
+      providerMode,
       usage,
     }
   } finally {

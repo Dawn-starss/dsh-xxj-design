@@ -62,7 +62,8 @@ test('pipeline learning is idempotent and changes the next product plan', async 
     assert.equal(second.usage.cloudCalls, 0)
 
     const manifest = JSON.parse(await readFile(join(directory, 'second-out', 'manifest.json'), 'utf8'))
-    assert.equal(manifest.schemaVersion, 3)
+    assert.equal(manifest.schemaVersion, 4)
+    assert.equal(manifest.providerMode, 'sharp')
     assert.equal(manifest.stylePlanningContext.preferredStyleDirectionId, 'warm-editorial')
     assert.equal(manifest.learning.promptRuns, 2)
   } finally {
