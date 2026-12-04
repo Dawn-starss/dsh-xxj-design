@@ -22,7 +22,7 @@ import { planAssets } from '../strategy/assetPlanner.ts'
 import { buildSalesStrategy, selectSellingPointCandidate, selectTitleCandidate, type SalesStrategy, type SellingPointCandidate, type TitleCandidate } from '../strategy/salesStrategy.ts'
 import { buildDirectionCandidates, selectDirectionCandidate, type DirectionCandidate, type DirectionCandidates } from '../strategy/directionCandidates.ts'
 
-export type ProviderMode = 'sharp' | 'comfyui' | 'auto'
+export type ProviderMode = 'sharp' | 'comfyui' | 'seedream' | 'auto'
 export type PipelineInteractionMode = 'explore' | 'production' | 'refine'
 export type PipelineState = 'awaiting-direction-selection' | 'direction-selected' | 'completed'
 
@@ -366,24 +366,42 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     }
     await mkdir(outputDir, { recursive: true })
     const sharpProvider = new SharpProvider({ outputDir })
-    const fallbackEnabled = sceneVariants ? false : input.fallbackToSharp ?? true
-    const provider: CountedProvider = input.provider
-      ? countProvider(input.provider)
-      : providerMode === 'sharp'
-        ? sharpProvider
-        : new RoutedProvider({
-          primary: new ComfyProvider({
-            outputDir,
-            ...(input.comfyuiUrl ? { baseUrl: input.comfyuiUrl } : {}),
-            ...(input.comfyuiWorkflowPath ? { workflowPath: input.comfyuiWorkflowPath } : {}),
-            ...(input.sceneWorkflowPath ? { sceneWorkflowPath: input.sceneWorkflowPath } : {}),
-            ...(input.providerRequestTimeoutMs !== undefined ? { requestTimeoutMs: input.providerRequestTimeoutMs } : {}),
-            ...(input.providerPollIntervalMs !== undefined ? { pollIntervalMs: input.providerPollIntervalMs } : {}),
-            ...(input.providerPollTimeoutMs !== undefined ? { pollTimeoutMs: input.providerPollTimeoutMs } : {}),
-          }),
-          fallback: sharpProvider,
-          fallbackEnabled,
+    const fallbackEnabled = providerMode === 'seedream' || sceneVariants ? false : input.fallbackToSharp ?? true
+    let provider: CountedProvider
+    if (input.provider) {
+      if (providerMode === 'seedream') {
+        const cloudProvider = input.provider
+        provider = countProvider({
+          id: cloudProvider.id,
+          capabilities: cloudProvider.capabilities,
+          healthcheck: () => cloudProvider.healthcheck(),
+          async generate(request, context) {
+            if (request.providerId === 'sharp') return sharpProvider.generate(request, context)
+            return cloudProvider.generate(request, context)
+          },
         })
+      } else {
+        provider = countProvider(input.provider)
+      }
+    } else if (providerMode === 'sharp') {
+      provider = sharpProvider
+    } else if (providerMode === 'seedream') {
+      throw new Error('providerMode seedream requires an explicitly configured provider')
+    } else {
+      provider = new RoutedProvider({
+        primary: new ComfyProvider({
+          outputDir,
+          ...(input.comfyuiUrl ? { baseUrl: input.comfyuiUrl } : {}),
+          ...(input.comfyuiWorkflowPath ? { workflowPath: input.comfyuiWorkflowPath } : {}),
+          ...(input.sceneWorkflowPath ? { sceneWorkflowPath: input.sceneWorkflowPath } : {}),
+          ...(input.providerRequestTimeoutMs !== undefined ? { requestTimeoutMs: input.providerRequestTimeoutMs } : {}),
+          ...(input.providerPollIntervalMs !== undefined ? { pollIntervalMs: input.providerPollIntervalMs } : {}),
+          ...(input.providerPollTimeoutMs !== undefined ? { pollTimeoutMs: input.providerPollTimeoutMs } : {}),
+        }),
+        fallback: sharpProvider,
+        fallbackEnabled,
+      })
+    }
     const prompts: StructuredPrompt[] = []
     const promptAudits: PromptAuditRecord[] = []
     const generations: GenerationResult[] = []
@@ -392,6 +410,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     const reviews: ReviewReport[] = []
     const sourceHash = analysis.sourceImage.hash
     const maxPromptRevisions = Math.max(0, Math.min(2, input.maxPromptRevisions ?? (input.promptAdapter ? 1 : 0)))
+    const idempotencyPrefix = providerMode === 'sharp' ? 'sharp_' : providerMode === 'seedream' ? 'seedream_' : 'routed_'
 
     const prepareAsset = async (asset: AssetSpec) => {
       const workflowId = input.provider
@@ -399,10 +418,12 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
         : providerMode !== 'sharp'
           ? asset.sceneVariant ? 'product-scene-variants-v2' : 'product-fidelity-v1'
           : undefined
+      const localWhiteBackground = providerMode === 'seedream' && asset.role === 'white-background'
+      const assetProvider = localWhiteBackground ? sharpProvider : provider
       const budget: GenerationRequest['budget'] = {
-        allowCloud: input.allowCloud ?? false,
-        maxCloudCalls: input.maxCloudCalls ?? 0,
-        maxTotalCalls: Math.max(providerMode !== 'sharp' && fallbackEnabled ? 2 : 1, input.maxCloudCalls ?? 0) + Math.max(0, Math.min(2, input.maxPromptRevisions ?? (input.promptAdapter ? 1 : 0))),
+        allowCloud: localWhiteBackground ? false : input.allowCloud ?? false,
+        maxCloudCalls: localWhiteBackground ? 0 : input.maxCloudCalls ?? 0,
+        maxTotalCalls: localWhiteBackground ? 1 : Math.max(providerMode !== 'sharp' && fallbackEnabled ? 2 : 1, input.maxCloudCalls ?? 0) + Math.max(0, Math.min(2, input.maxPromptRevisions ?? (input.promptAdapter ? 1 : 0))),
       }
       const promptInput: PromptBuildInput = {
         productFacts, categoryProfile, assetSpec: asset,
@@ -417,7 +438,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
         ...(stylePlanningContext.reasons.length ? {
           experience: { summary: stylePlanningContext.reasons.join('；'), rules: stylePlanningContext.reasons },
         } : {}),
-        provider: { id: provider.id, capabilities: provider.capabilities },
+        provider: { id: assetProvider.id, capabilities: assetProvider.capabilities },
         budget,
         ...(workflowId ? { workflowVersion: workflowId } : {}),
       }
@@ -436,20 +457,38 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
           version: built.audit.version, createdAt: built.audit.createdAt, updatedAt: built.audit.updatedAt, audit: built.audit,
         })
       }
+      if (!built.validation.valid) {
+        throw new Error('Prompt validation failed for asset ' + asset.id + ': ' + built.validation.issues.map((issue) => issue.code + ': ' + issue.message).join('; '))
+      }
       const request: GenerationRequest = {
-        idempotencyKey: (providerMode === 'sharp' ? 'sharp_' : 'routed_') + sha256(JSON.stringify({ assetId: asset.id, prompt, sourceHash })).slice(0, 32),
+        idempotencyKey: idempotencyPrefix + sha256(JSON.stringify({ assetId: asset.id, prompt, sourceHash })).slice(0, 32),
         assetSpec: asset,
         sourceImages: [imagePath],
         prompt,
-        providerId: provider.id,
+        providerId: assetProvider.id,
         ...(workflowId ? { workflowId } : {}),
         budget,
-        privacy: { allowUpload: input.allowUpload ?? false },
+        privacy: { allowUpload: localWhiteBackground ? false : input.allowUpload ?? false },
       }
       return { asset, promptInput, promptOptions, built, request }
     }
 
     const useBatchGeneration = input.batchGeneration !== undefined && maxPromptRevisions === 0 && !input.promptAdapter
+    const serialCloudBudgetEnabled = !useBatchGeneration && input.allowCloud === true && !provider.capabilities.localOnly
+    let remainingCloudCalls = serialCloudBudgetEnabled ? input.maxCloudCalls ?? 0 : 0
+    const requestWithSerialCloudBudget = (request: GenerationRequest): GenerationRequest => {
+      if (!serialCloudBudgetEnabled || !request.budget.allowCloud) return request
+      if (remainingCloudCalls < 1) {
+        throw new ProviderGenerationError('Cloud call budget exhausted', { attempts: 0, cloudCalls: 0 })
+      }
+      return {
+        ...request,
+        budget: { ...request.budget, maxCloudCalls: Math.min(request.budget.maxCloudCalls, remainingCloudCalls) },
+      }
+    }
+    const consumeSerialCloudUsage = (cloudCalls: number): void => {
+      if (serialCloudBudgetEnabled) remainingCloudCalls = Math.max(0, remainingCloudCalls - cloudCalls)
+    }
     if (useBatchGeneration) {
       const prepared = []
       for (const asset of assets) prepared.push(await prepareAsset(asset))
@@ -484,7 +523,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
             id: 'attempt_' + sha256(JSON.stringify({ requestId: request.idempotencyKey, promptAuditId: built.audit.id, status: 'failed' })).slice(0, 40),
             productId: productFacts.productId,
             assetId: asset.id,
-            providerId: provider.id,
+            providerId: request.providerId,
             promptAuditId: built.audit.id,
             attemptNumber: 1,
             status: 'failed',
@@ -505,7 +544,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
           id: 'attempt_' + sha256(JSON.stringify({ requestId: request.idempotencyKey, promptAuditId: built.audit.id, status: 'completed' })).slice(0, 40),
           productId: productFacts.productId,
           assetId: asset.id,
-          providerId: provider.id,
+          providerId: generation.providerId,
           promptAuditId: built.audit.id,
           generationId: generation.assetId,
           attemptNumber: 1,
@@ -530,13 +569,16 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
       let prompt = built.prompt
       let generation: GenerationResult
       try {
-        generation = await provider.generate(request, {})
+        const budgetedRequest = requestWithSerialCloudBudget(request)
+        generation = await provider.generate(budgetedRequest, {})
+        consumeSerialCloudUsage(generation.usage.cloudCalls)
       } catch (error) {
+        if (error instanceof ProviderGenerationError) consumeSerialCloudUsage(error.usage.cloudCalls)
         const attempt: RecordGenerationAttemptInput = {
           id: 'attempt_' + sha256(JSON.stringify({ requestId: request.idempotencyKey, promptAuditId: built.audit.id, status: 'failed' })).slice(0, 40),
           productId: productFacts.productId,
           assetId: asset.id,
-          providerId: provider.id,
+          providerId: request.providerId,
           promptAuditId: built.audit.id,
           attemptNumber: generationAttempts.filter((item) => item.assetId === asset.id).length + 1,
           status: 'failed',
@@ -554,7 +596,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
         id: 'attempt_' + sha256(JSON.stringify({ requestId: request.idempotencyKey, promptAuditId: built.audit.id, status: 'completed' })).slice(0, 40),
         productId: productFacts.productId,
         assetId: asset.id,
-        providerId: provider.id,
+        providerId: generation.providerId,
         promptAuditId: built.audit.id,
         generationId: generation.assetId,
         attemptNumber: generationAttempts.filter((item) => item.assetId === asset.id).length,
@@ -584,19 +626,25 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
             version: revised.audit.version, createdAt: revised.audit.createdAt, updatedAt: revised.audit.updatedAt, audit: revised.audit,
           })
         }
+        if (!revised.validation.valid) {
+          throw new Error('Prompt validation failed for asset ' + asset.id + ': ' + revised.validation.issues.map((issue) => issue.code + ': ' + issue.message).join('; '))
+        }
         const revisedRequest: GenerationRequest = {
           ...request,
           prompt,
-          idempotencyKey: (providerMode === 'sharp' ? 'sharp_' : 'routed_') + sha256(JSON.stringify({ assetId: asset.id, prompt, sourceHash, revision: revised.audit.revision })).slice(0, 32),
+          idempotencyKey: idempotencyPrefix + sha256(JSON.stringify({ assetId: asset.id, prompt, sourceHash, revision: revised.audit.revision })).slice(0, 32),
         }
         try {
-          generation = await provider.generate(revisedRequest, {})
+          const budgetedRevisedRequest = requestWithSerialCloudBudget(revisedRequest)
+          generation = await provider.generate(budgetedRevisedRequest, {})
+          consumeSerialCloudUsage(generation.usage.cloudCalls)
         } catch (error) {
+          if (error instanceof ProviderGenerationError) consumeSerialCloudUsage(error.usage.cloudCalls)
           const attempt: RecordGenerationAttemptInput = {
             id: 'attempt_' + sha256(JSON.stringify({ requestId: revisedRequest.idempotencyKey, promptAuditId: revised.audit.id, status: 'failed' })).slice(0, 40),
             productId: productFacts.productId,
             assetId: asset.id,
-            providerId: provider.id,
+            providerId: revisedRequest.providerId,
             promptAuditId: revised.audit.id,
             attemptNumber: generationAttempts.filter((item) => item.assetId === asset.id).length + 1,
             status: 'failed',
@@ -614,7 +662,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
           id: 'attempt_' + sha256(JSON.stringify({ requestId: revisedRequest.idempotencyKey, promptAuditId: revised.audit.id, status: 'completed' })).slice(0, 40),
           productId: productFacts.productId,
           assetId: asset.id,
-          providerId: provider.id,
+          providerId: generation.providerId,
           promptAuditId: revised.audit.id,
           generationId: generation.assetId,
           attemptNumber: generationAttempts.filter((item) => item.assetId === asset.id).length,

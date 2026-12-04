@@ -36,6 +36,9 @@
     "cli": "tsx src/cli.ts",
     "fidelity": "tsx scripts/comfy-fidelity-regression.ts",
     "scene": "tsx scripts/comfy-scene-variants.ts",
+    "seedream": "tsx scripts/seedream-enhance.ts",
+    "seedream-batch": "tsx scripts/seedream-batch.ts",
+    "stage0-evidence": "node scripts/stage0-production-evidence.mjs",
     "collection": "tsx scripts/collection.ts",
     "prepack": "npm run build"
   },

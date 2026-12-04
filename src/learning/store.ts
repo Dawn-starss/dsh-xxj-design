@@ -78,7 +78,8 @@ export type UpsertDesignPreferenceInput = Omit<Timestamped<DesignPreference>, 'w
 const feedbackWeight = { accepted: 1, rejected: -1, 'needs-work': -0.25 } as const
 const feedbackAppearanceChoice = { accepted: 'selected', rejected: 'rejected', 'needs-work': 'shortlisted' } as const
 
-function deterministicId(prefix: string, value: unknown): string {
+// Legacy persisted IDs intentionally hash raw JSON.stringify output for compatibility.
+function rawDeterministicId(prefix: string, value: unknown): string {
   return prefix + '_' + createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
@@ -321,7 +322,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
         if (!Number.isInteger(input.attemptNumber) || input.attemptNumber < 1) {
           throw new Error('attemptNumber must be a positive integer')
         }
-        const id = input.id ?? deterministicId('generation_attempt', {
+        const id = input.id ?? rawDeterministicId('generation_attempt', {
           productId: input.productId, assetId: input.assetId, providerId: input.providerId,
           promptAuditId: input.promptAuditId ?? null, generationId: input.generationId ?? null,
           attemptNumber: input.attemptNumber,
@@ -370,7 +371,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
             times.createdAt, times.updatedAt).changes
         if (inserted > 0) {
           recordAppearance({
-            id: deterministicId('appearance', { source: 'direction_choice', id }),
+            id: rawDeterministicId('appearance', { source: 'direction_choice', id }),
             productId: input.productId,
             directionId: input.directionId ?? input.candidateId,
             choice: input.selected ? 'selected' : 'rejected',
@@ -397,7 +398,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
     },
     recordStyleFeedback(input) {
       return transaction(() => {
-        const id = input.id ?? deterministicId('style_feedback', {
+        const id = input.id ?? rawDeterministicId('style_feedback', {
           assetId: input.assetId, styleId: input.styleId, outcome: input.outcome,
           score: input.score ?? null, note: input.note ?? null, scope: input.scope ?? 'global',
         })
@@ -416,7 +417,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
             updatedAt: times.updatedAt,
           }, times)
           recordAppearance({
-            id: deterministicId('appearance', { source: 'style_feedback', id }),
+            id: rawDeterministicId('appearance', { source: 'style_feedback', id }),
             productId: feedbackProductId(input),
             directionId: input.styleId,
             choice: feedbackAppearanceChoice[input.outcome],

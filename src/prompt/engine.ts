@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto'
 import { assetSpecSchema, categoryProfileSchema, productFactsSchema } from '../core/schemas.ts'
 import type { StructuredPrompt } from '../core/types.ts'
+import { isConfirmedFact } from '../core/facts.ts'
 import { aiStructuredPromptPatchSchema, promptBuildInputSchema } from './schemas.ts'
 import { applyAIPatch, buildLocalPrompt, unique } from './local.ts'
 import { validatePromptFacts } from './validation.ts'
 import type {
-  AIStructuredPromptPatch, PromptAIAdapter, PromptAuditRecord, PromptBuildInput,
+  AIStructuredPromptPatch, PromptAuditRecord, PromptBuildInput,
   PromptBuildOptions, PromptBuildResult,
 } from './types.ts'
 
-export const PROMPT_VERSION = 'prompt-v1'
+export const PROMPT_VERSION = 'prompt-v4'
 export const ADAPTER_FALLBACK_FLAG = 'AI 适配器未配置，使用本地规则模板，提示词表达待确认'
 const AI_REJECTED_FLAG = 'AI 输出未通过 Schema 或事实校验，已回退本地规则模板'
 
@@ -29,6 +30,17 @@ export function hashPromptInput(input: PromptBuildInput): string {
 
 function validationError(messages: string[]): Error {
   return new Error(messages.join('; '))
+}
+
+function adapterSafeInput(input: PromptBuildInput): PromptBuildInput {
+  return structuredClone({
+    ...input,
+    productFacts: {
+      ...input.productFacts,
+      facts: input.productFacts.facts.filter(isConfirmedFact),
+      observedVisuals: [],
+    },
+  })
 }
 
 /** Local-first entry point. No default adapter exists, so no external API can be called. */
@@ -56,7 +68,7 @@ export async function buildPrompt(
   } else {
     adapterId = adapter.id
     try {
-      const response = await adapter.build(input, { now, signal: options.signal })
+      const response = await adapter.build(adapterSafeInput(input), { now, signal: options.signal })
       const parsedPatch = aiStructuredPromptPatchSchema.safeParse(response)
       if (!parsedPatch.success) throw validationError(parsedPatch.error.issues.map((issue) => issue.path.join('.') + ': ' + issue.message))
       const candidate = applyAIPatch(local.prompt, parsedPatch.data as AIStructuredPromptPatch)

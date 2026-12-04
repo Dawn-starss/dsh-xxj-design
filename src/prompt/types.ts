@@ -1,6 +1,6 @@
 import type {
   AssetSpec, CategoryProfile, GenerationBudget, ProductFacts, ProviderCapabilities,
-  PromptRunRecord, ReviewIssue, ReviewReport, StructuredPrompt,
+  PromptRunRecord, ReviewIssue, StructuredPrompt,
 } from '../core/types.ts'
 
 /** All factual and execution inputs for section 8.1. Adapters never receive live clients. */

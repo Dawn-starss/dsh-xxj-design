@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import sharp from 'sharp'
 import { sha256 } from '../src/core/hash.ts'
@@ -111,8 +112,7 @@ test('ComfyProvider uploads, queues, polls, downloads, and composites text local
     assert.deepEqual(result.provenance.inputHashes, [sha256(await readFile(sourcePath))])
     assert.equal(result.provenance.createdAt, '2026-12-01T00:00:00.000Z')
     assert.equal(provider.getCallCount(), 1)
-    const scenePath = join(directory, 'assets', 'asset_1-scene.png')
-    assert.deepEqual(await readFile(scenePath), scene)
+    assert.deepEqual(await readdir(join(directory, 'assets')), ['asset_1.png'], 'successful postprocessing must leave only the published asset')
     assert.equal(result.outputPaths[0], join(directory, 'assets', 'asset_1.png'))
     assert.ok((await stat(result.outputPaths[0]!)).size > 0)
     const metadata = await sharp(result.outputPaths[0]!).metadata()
@@ -120,6 +120,73 @@ test('ComfyProvider uploads, queues, polls, downloads, and composites text local
     assert.equal(metadata.height, 64)
     const { data } = await sharp(result.outputPaths[0]!).extract({ left: 10, top: 10, width: 1, height: 1 }).raw().toBuffer({ resolveWithObject: true })
     assert.ok(data[0]! > 200 && data[1]! > 200 && data[2]! > 200, 'local text overlay panel should be visible')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider removes attempt files when postprocessing fails', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-postprocess-failure-'))
+  try {
+    const { sourcePath } = await fixture(directory)
+    const previousOutput = Buffer.from('previous-asset')
+    await mkdir(join(directory, 'assets'), { recursive: true })
+    await writeFile(join(directory, 'assets', 'asset_1.png'), previousOutput)
+    let historyCalls = 0
+    const fetchImpl = (async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/upload/image') return json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/prompt') return json({ prompt_id: 'prompt-failure' })
+      if (url.pathname === '/history/prompt-failure') {
+        historyCalls += 1
+        if (historyCalls === 1) return json({})
+        return json({ 'prompt-failure': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'broken.png', subfolder: '', type: 'output' }] } } } })
+      }
+      if (url.pathname === '/view') return new Response(new Uint8Array(Buffer.from('not-a-png')), { headers: { 'content-type': 'image/png' } })
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const provider = new ComfyProvider({ outputDir: directory, fetchImpl, pollIntervalMs: 1 })
+    await assert.rejects(provider.generate(request(sourcePath), {}), /unsupported|image|Input buffer/i)
+    assert.deepEqual(await readdir(join(directory, 'assets')), ['asset_1.png'], 'failed postprocessing must restore the previous asset without attempt files')
+    assert.deepEqual(await readFile(join(directory, 'assets', 'asset_1.png')), previousOutput)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider retains the previous asset backup when restoration fails', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-restore-failure-'))
+  try {
+    const { sourcePath } = await fixture(directory)
+    const previousOutput = Buffer.from('previous-asset')
+    const assetsDirectory = join(directory, 'assets')
+    await mkdir(assetsDirectory, { recursive: true })
+    await writeFile(join(assetsDirectory, 'asset_1.png'), previousOutput)
+    let historyCalls = 0
+    const fetchImpl = (async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/upload/image') return json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/prompt') return json({ prompt_id: 'prompt-restore-failure' })
+      if (url.pathname === '/history/prompt-restore-failure') {
+        historyCalls += 1
+        if (historyCalls === 1) return json({})
+        return json({ 'prompt-restore-failure': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'broken.png', subfolder: '', type: 'output' }] } } } })
+      }
+      if (url.pathname === '/view') return new Response(new Uint8Array(Buffer.from('not-a-png')), { headers: { 'content-type': 'image/png' } })
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const provider = new class extends ComfyProvider {
+      protected onBeforeRestorePreviousAsset(): void { throw new Error('restore-failed') }
+    }({ outputDir: directory, fetchImpl, pollIntervalMs: 1 })
+    await assert.rejects(provider.generate(request(sourcePath), {}), (error: unknown) => {
+      assert.ok(error instanceof AggregateError)
+      assert.match(error.message, /previous asset retained at/)
+      return true
+    })
+    const entries = await readdir(assetsDirectory)
+    assert.equal(entries.length, 1)
+    assert.match(entries[0]!, /^\.asset_1-backup-/)
+    assert.deepEqual(await readFile(join(assetsDirectory, entries[0]!, 'previous.png')), previousOutput)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -229,6 +296,262 @@ test('ComfyProvider propagates context abort before and during network requests'
     assert.equal(fetchCalls, 1)
     assert.equal(abortingProvider.getCallCount(), 1)
   } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+const sceneWorkflowPath = fileURLToPath(new URL('../workflows/comfyui/product-scene-variants-v2.json', import.meta.url))
+
+function sceneRequest(sourcePath: string, assetId = 'asset_1'): GenerationRequest {
+  const value = request(sourcePath)
+  value.assetSpec.id = assetId
+  value.assetSpec.role = 'scene'
+  value.assetSpec.width = 160
+  value.assetSpec.height = 120
+  value.assetSpec.sceneVariant = {
+    key: 'warm-linen-center',
+    sceneId: 'warm-linen',
+    sceneDirection: '暖色亚麻桌面的生活方式场景',
+    lightingDirection: '左侧自然柔光',
+    compositionId: 'center',
+    compositionDirection: '商品居中，背景留白',
+    productScale: 0.5,
+    denoise: 0.8,
+  }
+  value.prompt.workflowRoute = 'comfyui-inpaint'
+  return value
+}
+
+async function sceneFixture(directory: string): Promise<{ sourcePath: string; sourceMask: Buffer; generated: Buffer }> {
+  const sourcePath = join(directory, 'scene-product.png')
+  const product = await sharp({ create: { width: 80, height: 80, channels: 4, background: '#c43030' } })
+    .composite([{ input: await sharp({ create: { width: 30, height: 30, channels: 4, background: '#ffffff' } }).png().toBuffer(), left: 25, top: 25 }])
+    .png().toBuffer()
+  await sharp({ create: { width: 200, height: 200, channels: 4, background: '#ffffff' } })
+    .composite([{ input: product, left: 60, top: 60 }])
+    .png().toFile(sourcePath)
+  const sourceMask = await sharp({ create: { width: 200, height: 200, channels: 3, background: '#000000' } })
+    .composite([{ input: await sharp({ create: { width: 80, height: 80, channels: 3, background: '#ffffff' } }).png().toBuffer(), left: 60, top: 60 }])
+    .png().toBuffer()
+  const generated = await sharp({ create: { width: 160, height: 120, channels: 3, background: '#446688' } }).png().toBuffer()
+  return { sourcePath, sourceMask, generated }
+}
+
+function sceneFetch(sourceMask: Buffer, generated: Buffer, options: { maskGate?: Promise<void>; onUpload?: (count: number) => void } = {}): {
+  fetchImpl: typeof fetch
+  counts: { uploads: number; maskPrompts: number; scenePrompts: number }
+} {
+  const counts = { uploads: 0, maskPrompts: 0, scenePrompts: 0 }
+  const fetchImpl = (async (input, init) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/upload/image') {
+      counts.uploads += 1
+      options.onUpload?.(counts.uploads)
+      return json({ name: 'uploaded-' + counts.uploads + '.png', subfolder: 'scene', type: 'input' })
+    }
+    if (url.pathname === '/prompt') {
+      const nodes = (JSON.parse(String(init?.body)) as { prompt: Record<string, { class_type?: string }> }).prompt
+      if (nodes['2']?.class_type === 'RMBG') {
+        counts.maskPrompts += 1
+        if (options.maskGate) await options.maskGate
+        return json({ prompt_id: 'mask-prompt' })
+      }
+      counts.scenePrompts += 1
+      return json({ prompt_id: 'scene-prompt-' + counts.scenePrompts })
+    }
+    if (url.pathname === '/history/mask-prompt') {
+      return json({ 'mask-prompt': { status: { status_str: 'success' }, outputs: { '3': { images: [{ filename: 'source-mask.png', subfolder: '', type: 'output' }] } } } })
+    }
+    if (url.pathname.startsWith('/history/scene-prompt-')) {
+      const promptId = url.pathname.slice('/history/'.length)
+      return json({ [promptId]: { status: { status_str: 'success' }, outputs: { '9': { images: [{ filename: 'generated.png', subfolder: '', type: 'output' }] } } } })
+    }
+    if (url.pathname === '/view') {
+      const bytes = url.searchParams.get('filename') === 'source-mask.png' ? sourceMask : generated
+      return new Response(new Blob([new Uint8Array(bytes)]), { headers: { 'content-type': 'image/png' } })
+    }
+    throw new Error('Unexpected route: ' + url.pathname)
+  }) as typeof fetch
+  return { fetchImpl, counts }
+}
+
+test('ComfyProvider shares an in-flight source mask across different assets', { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-mask-inflight-'))
+  try {
+    const { sourcePath, sourceMask, generated } = await sceneFixture(directory)
+    let releaseMask!: () => void
+    const maskGate = new Promise<void>((resolve) => { releaseMask = resolve })
+    const { fetchImpl, counts } = sceneFetch(sourceMask, generated, { maskGate })
+    const provider = new ComfyProvider({ outputDir: directory, sceneWorkflowPath, fetchImpl, pollIntervalMs: 1 })
+    const waitFor = async (predicate: () => boolean | Promise<boolean>) => {
+      const deadline = Date.now() + 2_000
+      while (!(await predicate())) {
+        if (Date.now() >= deadline) throw new Error('timed out waiting for concurrent mask state')
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+    }
+    const firstPromise = provider.generate(sceneRequest(sourcePath, 'asset_1'), {})
+    await waitFor(() => counts.maskPrompts === 1)
+    const secondPromise = provider.generate(sceneRequest(sourcePath, 'asset_2'), {})
+    await waitFor(() => provider.getCallCount() === 2)
+    await waitFor(async () => (await readdir(join(directory, 'assets'))).length >= 4)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    releaseMask()
+    const [first, second] = await Promise.all([firstPromise, secondPromise])
+    assert.equal(counts.maskPrompts, 1, 'concurrent identical inputs must share one RMBG prompt')
+    assert.equal(counts.scenePrompts, 2)
+    assert.equal(first.outputPaths[0], join(directory, 'assets', 'asset_1.png'))
+    assert.equal(second.outputPaths[0], join(directory, 'assets', 'asset_2.png'))
+    assert.deepEqual((await readdir(join(directory, 'assets'))).sort(), ['asset_1-source-mask.png', 'asset_1.png', 'asset_2.png'])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider cleans failed source-mask publication and retries without cache pollution', { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-mask-publish-failure-'))
+  try {
+    const { sourcePath, sourceMask, generated } = await sceneFixture(directory)
+    const assetsDirectory = join(directory, 'assets')
+    const blockedMaskPath = join(assetsDirectory, 'asset_1-source-mask.png')
+    await mkdir(blockedMaskPath, { recursive: true })
+    const { fetchImpl, counts } = sceneFetch(sourceMask, generated)
+    const provider = new ComfyProvider({ outputDir: directory, sceneWorkflowPath, fetchImpl, pollIntervalMs: 1 })
+    await assert.rejects(provider.generate(sceneRequest(sourcePath), {}), /EISDIR|EPERM|ENOTEMPTY|directory/i)
+    assert.deepEqual(await readdir(assetsDirectory), ['asset_1-source-mask.png'], 'failed publication must remove the temporary mask')
+    assert.equal((await stat(blockedMaskPath)).isDirectory(), true)
+
+    await rm(blockedMaskPath, { recursive: true, force: true })
+    const result = await provider.generate(sceneRequest(sourcePath), {})
+    assert.equal(counts.maskPrompts, 2, 'a failed mask computation must not populate the inputHash cache')
+    assert.equal(provider.getCallCount(), 4)
+    assert.equal(result.outputPaths[0], join(assetsDirectory, 'asset_1.png'))
+    assert.deepEqual((await readdir(assetsDirectory)).sort(), ['asset_1-source-mask.png', 'asset_1.png'])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider serializes concurrent generation for the same resolved asset path', { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-asset-serialization-'))
+  try {
+    const { sourcePath, scene } = await fixture(directory)
+    const assetsDirectory = join(directory, 'assets')
+    const previousOutput = Buffer.from('previous-asset')
+    await mkdir(assetsDirectory, { recursive: true })
+    await writeFile(join(assetsDirectory, 'asset_1.png'), previousOutput)
+    let activePrompts = 0
+    let maxActivePrompts = 0
+    let promptCount = 0
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/upload/image') return json({ name: 'uploaded.png', subfolder: '', type: 'input' })
+      if (url.pathname === '/prompt') {
+        promptCount += 1
+        activePrompts += 1
+        maxActivePrompts = Math.max(maxActivePrompts, activePrompts)
+        const promptId = 'prompt-' + promptCount
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+          return json({ prompt_id: promptId })
+        } finally {
+          activePrompts -= 1
+        }
+      }
+      if (url.pathname.startsWith('/history/prompt-')) {
+        const promptId = url.pathname.slice('/history/'.length)
+        return json({ [promptId]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
+      }
+      if (url.pathname === '/view') return new Response(new Blob([new Uint8Array(scene)]), { headers: { 'content-type': 'image/png' } })
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const provider = new ComfyProvider({ outputDir: directory, fetchImpl, pollIntervalMs: 1 })
+    const [first, second] = await Promise.all([
+      provider.generate(request(sourcePath), {}),
+      provider.generate(request(sourcePath), {}),
+    ])
+    assert.equal(maxActivePrompts, 1, 'same-asset generation prompts must not overlap')
+    assert.equal(promptCount, 2)
+    assert.equal(provider.getCallCount(), 2)
+    assert.equal(first.outputPaths[0], join(assetsDirectory, 'asset_1.png'))
+    assert.equal(second.outputPaths[0], first.outputPaths[0])
+    assert.notDeepEqual(await readFile(first.outputPaths[0]!), previousOutput)
+    assert.deepEqual(await readdir(assetsDirectory), ['asset_1.png'], 'serialized success must not leave attempt or backup directories')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider keeps later same-asset work queued when a waiter aborts', { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-asset-abort-queue-'))
+  let firstPromise: ReturnType<ComfyProvider['generate']> | undefined
+  let abortedPromise: ReturnType<ComfyProvider['generate']> | undefined
+  let thirdPromise: ReturnType<ComfyProvider['generate']> | undefined
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+  try {
+    const { sourcePath, scene } = await fixture(directory)
+    const assetsDirectory = join(directory, 'assets')
+    let activePrompts = 0
+    let maxActivePrompts = 0
+    let promptCount = 0
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/upload/image') return json({ name: 'uploaded.png', subfolder: '', type: 'input' })
+      if (url.pathname === '/prompt') {
+        promptCount += 1
+        activePrompts += 1
+        maxActivePrompts = Math.max(maxActivePrompts, activePrompts)
+        const promptId = 'prompt-' + promptCount
+        try {
+          if (promptCount === 1) await firstGate
+          return json({ prompt_id: promptId })
+        } finally {
+          activePrompts -= 1
+        }
+      }
+      if (url.pathname.startsWith('/history/prompt-')) {
+        const promptId = url.pathname.slice('/history/'.length)
+        return json({ [promptId]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
+      }
+      if (url.pathname === '/view') return new Response(new Blob([new Uint8Array(scene)]), { headers: { 'content-type': 'image/png' } })
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const provider = new ComfyProvider({ outputDir: directory, fetchImpl, pollIntervalMs: 1 })
+    const outputPath = join(assetsDirectory, 'asset_1.png')
+    const queue = (provider as unknown as { assetQueues: Map<string, Promise<void>> }).assetQueues
+    const waitFor = async (predicate: () => boolean) => {
+      const deadline = Date.now() + 2_000
+      while (!predicate()) {
+        if (Date.now() >= deadline) throw new Error('timed out waiting for queued abort state')
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+    }
+
+    firstPromise = provider.generate(request(sourcePath), {})
+    await waitFor(() => activePrompts === 1)
+    const firstTail = queue.get(outputPath)
+    const controller = new AbortController()
+    abortedPromise = provider.generate(request(sourcePath), { signal: controller.signal })
+    await waitFor(() => queue.get(outputPath) !== firstTail)
+    controller.abort()
+    await assert.rejects(abortedPromise, /abort/i)
+
+    thirdPromise = provider.generate(request(sourcePath), {})
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(activePrompts, 1, 'aborting a queued waiter must not release work ahead of the active asset operation')
+    releaseFirst()
+    const [first, third] = await Promise.all([firstPromise, thirdPromise])
+    assert.equal(maxActivePrompts, 1)
+    assert.equal(promptCount, 2)
+    assert.equal(provider.getCallCount(), 2)
+    assert.equal(first.outputPaths[0], outputPath)
+    assert.equal(third.outputPaths[0], outputPath)
+    assert.deepEqual(await readdir(assetsDirectory), ['asset_1.png'])
+  } finally {
+    releaseFirst()
+    const pending = [firstPromise, abortedPromise, thirdPromise].filter((value): value is ReturnType<ComfyProvider['generate']> => value !== undefined)
+    await Promise.allSettled(pending)
     await rm(directory, { recursive: true, force: true })
   }
 })

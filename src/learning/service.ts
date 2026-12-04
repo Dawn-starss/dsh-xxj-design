@@ -1,4 +1,5 @@
 import { sha256 } from '../core/hash.ts'
+import { deterministicId, stableJson } from '../core/ids.ts'
 import type {
   AssetSpec,
   GenerationResult,
@@ -26,28 +27,6 @@ export interface PipelineLearningInput {
   generationAttempts?: RecordGenerationAttemptInput[]
   sourceHash: string
   createdAt: string
-}
-
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize)
-  if (value !== null && typeof value === 'object') {
-    const source = value as Record<string, unknown>
-    return Object.fromEntries(
-      Object.keys(source)
-        .sort()
-        .filter((key) => source[key] !== undefined)
-        .map((key) => [key, canonicalize(source[key])]),
-    )
-  }
-  return value
-}
-
-function stableJson(value: unknown): string {
-  return JSON.stringify(canonicalize(value))
-}
-
-function deterministicId(prefix: string, value: unknown): string {
-  return prefix + '_' + sha256(stableJson(value))
 }
 
 function requireAt<T>(items: T[], index: number, label: string, assetId: string): T {
@@ -117,7 +96,7 @@ export function recordPipelineLearning(input: PipelineLearningInput): LearningSu
       workflowId: generation.workflowId ?? null,
       seed: generation.seed ?? null,
     })
-    const generationRun = input.store.recordGenerationRun({
+    input.store.recordGenerationRun({
       id: generationRunId,
       productId: input.productId,
       assetId: asset.id,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,7 +10,6 @@ import { ComfyProvider } from '../src/providers/comfyProvider.ts'
 import {
   buildComfyPrompt,
   loadComfyWorkflow,
-  type ComfyWorkflowDefinition,
   type ComfyWorkflowNode,
 } from '../src/providers/comfyWorkflow.ts'
 import { compositeProductLayer, createSceneCanvas, gradeSceneBackground } from '../src/render/sceneCanvas.ts'
@@ -361,7 +360,7 @@ test('provided source masks stay pixel-aligned during raw-buffer cropping', asyn
   }
 })
 
-test('compositeProductLayer restores every opaque product pixel exactly', async () => {
+test('compositeProductLayer restores every opaque product pixel exactly when relighting is disabled', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-scene-composite-'))
   try {
     const sourcePath = await productFixture(directory)
@@ -369,7 +368,7 @@ test('compositeProductLayer restores every opaque product pixel exactly', async 
     const scenePath = join(directory, 'generated-scene.png')
     const outputPath = join(directory, 'composed.png')
     await sharp({ create: { width: 160, height: 120, channels: 3, background: '#336699' } }).png().toFile(scenePath)
-    await compositeProductLayer({ scenePath, productLayerPath: result.productLayerPath, outputPath })
+    await compositeProductLayer({ scenePath, productLayerPath: result.productLayerPath, outputPath, realism: { productRelight: { strength: 0 } } })
     const [product, composed] = await Promise.all([
       sharp(result.productLayerPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
       sharp(outputPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
@@ -448,14 +447,14 @@ test('ComfyProvider scene branch uploads canvas and mask, inpaints background, a
     assert.equal(result.workflowId, 'product-scene-variants-v2')
     assert.equal(result.provenance.promptVersion, 'product-scene-variants-v2')
     assert.match(result.warnings.join(' '), /蒙版白区覆盖率/)
-    assert.ok((await stat(join(directory, 'assets', 'asset_scene_1-scene.png'))).size > 0)
-    assert.ok((await stat(join(directory, 'assets', 'asset_scene_1-composed.png'))).size > 0)
+    assert.deepEqual((await readdir(join(directory, 'assets'))).sort(), ['asset_scene_1-source-mask.png', 'asset_scene_1.png'], 'scene preprocessing must leave only the cached source mask and published asset')
     assert.ok((await stat(result.outputPaths[0]!)).size > 0)
     assert.equal(provider.getCallCount(), 2, 'one RMBG preprocessing prompt plus one scene generation prompt')
     const second = await provider.generate(request(sourcePath, assetSpec({ id: 'asset_scene_2' })), { now: () => new Date('2026-12-01T00:00:01.000Z') })
     assert.equal(uploadCount, 5, 'the second asset reuses the cached RMBG source mask')
     assert.equal(provider.getCallCount(), 3)
     assert.ok((await stat(second.outputPaths[0]!)).size > 0)
+    assert.deepEqual((await readdir(join(directory, 'assets'))).sort(), ['asset_scene_1-source-mask.png', 'asset_scene_1.png', 'asset_scene_2.png'])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import type { AssetSpec, GenerationResult, ReviewReport, StructuredPrompt } from '../src/core/types.ts'
 import { openLearningStore, type LearningStore } from '../src/learning/store.ts'
-import { recordDirectionChoice, recordPipelineLearning, recordStyleFeedback } from '../src/learning/service.ts'
+import { recordDirectionChoice, recordPipelineLearning } from '../src/learning/service.ts'
 
 function withStore(run: (store: LearningStore, dataDir: string) => void): void {
   const dataDir = mkdtempSync(join(tmpdir(), 'dsh-learning-regression-'))

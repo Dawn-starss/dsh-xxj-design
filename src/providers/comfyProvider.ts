@@ -1,7 +1,9 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, extname, resolve } from 'node:path'
 import sharp from 'sharp'
 import { sha256 } from '../core/hash.ts'
+import { stableJson } from '../core/ids.ts'
 import { generationRequestSchema } from '../core/schemas.ts'
 import { buildTextOverlay } from '../render/textLayers.ts'
 import { compositeProductLayer, createSceneCanvas, gradeSceneBackground, type SceneCanvasResult } from '../render/sceneCanvas.ts'
@@ -154,6 +156,8 @@ export class ComfyProvider implements ImageProvider {
 
   private callCount = 0
   private readonly sourceMasks = new Map<string, string>()
+  private readonly sourceMaskPromises = new Map<string, Promise<string>>()
+  private readonly assetQueues = new Map<string, Promise<void>>()
   private readonly baseUrl: string
   private readonly outputDir: string
   private readonly requestTimeoutMs: number
@@ -176,6 +180,8 @@ export class ComfyProvider implements ImageProvider {
     this.workflow = options.workflow
   }
 
+  protected onBeforeRestorePreviousAsset(_backupPath: string): void {}
+
   private async withRequest<T>(signal: AbortSignal | undefined, operation: (requestSignal: AbortSignal) => Promise<T>): Promise<T> {
     throwIfAborted(signal)
     const controller = new AbortController()
@@ -191,6 +197,48 @@ export class ComfyProvider implements ImageProvider {
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private async withAssetLock<T>(key: string, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
+    throwIfAborted(signal)
+    const previous = this.assetQueues.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolveQueue) => { release = resolveQueue })
+    this.assetQueues.set(key, current)
+    let acquired = false
+    const finish = () => {
+      release()
+      if (this.assetQueues.get(key) === current) this.assetQueues.delete(key)
+    }
+    try {
+      if (signal) {
+        let onAbort: (() => void) | undefined
+        try {
+          await Promise.race([
+            previous,
+            new Promise<never>((_resolve, reject) => {
+              onAbort = () => reject(abortError(signal))
+              signal.addEventListener('abort', onAbort, { once: true })
+              if (signal.aborted) onAbort()
+            }),
+          ])
+        } finally {
+          if (onAbort) signal.removeEventListener('abort', onAbort)
+        }
+      } else {
+        await previous
+      }
+      throwIfAborted(signal)
+      acquired = true
+      return await operation()
+    } finally {
+      if (acquired) {
+        finish()
+      } else {
+        // An aborted waiter must not release later waiters ahead of the operation it was queued behind.
+        void previous.then(finish, finish)
+      }
     }
   }
 
@@ -230,7 +278,19 @@ export class ComfyProvider implements ImageProvider {
   private async createSourceMask(sourcePath: string, inputHash: string, assetId: string, signal?: AbortSignal): Promise<string> {
     const cached = this.sourceMasks.get(inputHash)
     if (cached) return cached
+    const pending = this.sourceMaskPromises.get(inputHash)
+    if (pending) return pending
     throwIfAborted(signal)
+    const promise = this.computeSourceMask(sourcePath, inputHash, assetId, signal)
+    this.sourceMaskPromises.set(inputHash, promise)
+    try {
+      return await promise
+    } finally {
+      if (this.sourceMaskPromises.get(inputHash) === promise) this.sourceMaskPromises.delete(inputHash)
+    }
+  }
+
+  private async computeSourceMask(sourcePath: string, inputHash: string, assetId: string, signal?: AbortSignal): Promise<string> {
     const image = await this.uploadImage(sourcePath, signal)
     const prompt: JsonObject = {
       '1': { class_type: 'LoadImage', inputs: { image } },
@@ -282,7 +342,18 @@ export class ComfyProvider implements ImageProvider {
     const assetsDir = resolve(this.outputDir, 'assets')
     await mkdir(assetsDir, { recursive: true })
     const maskPath = resolve(assetsDir, assetId + '-source-mask.png')
-    await writeFile(maskPath, maskBytes)
+    const temporaryMaskPath = resolve(assetsDir, '.' + assetId + '-source-mask-' + randomUUID() + '.tmp')
+    try {
+      await writeFile(temporaryMaskPath, maskBytes)
+      await rename(temporaryMaskPath, maskPath)
+    } catch (error) {
+      try {
+        await rm(temporaryMaskPath, { force: true })
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'ComfyProvider source mask cleanup failed')
+      }
+      throw error
+    }
     this.sourceMasks.set(inputHash, maskPath)
     return maskPath
   }
@@ -307,7 +378,6 @@ export class ComfyProvider implements ImageProvider {
     if (parsed.budget.maxTotalCalls < 1) throw new Error('Generation budget allows no total calls')
     if (parsed.sourceImages.length !== 1) throw new Error('ComfyProvider requires exactly one source image')
     if (parsed.assetSpec.role === 'white-background') throw new Error('ComfyProvider does not support white-background assets')
-
     const sourcePath = parsed.sourceImages[0]!
     const assetId = parsed.assetSpec.id
     if (!/^[A-Za-z0-9_-]+$/.test(assetId)) throw new Error('ComfyProvider asset id must be a safe filename')
@@ -318,117 +388,170 @@ export class ComfyProvider implements ImageProvider {
     const useSceneWorkflow = sceneVariant !== undefined
     const workflow = await this.workflowDefinition(useSceneWorkflow)
     const size = generationSize(parsed.assetSpec.width, parsed.assetSpec.height, workflow.meta.maxGenerationPixels, workflow.meta.dimensionAlignment ?? 2)
+    const assetsDir = resolve(this.outputDir, 'assets')
+    const outputPath = resolve(assetsDir, assetId + '.png')
+    return await this.withAssetLock(outputPath, context.signal, async () => {
     this.callCount += 1
+    await mkdir(assetsDir, { recursive: true })
+    const attemptDirectory = await mkdtemp(resolve(assetsDir, '.' + assetId + '-'))
+    let backupDirectory: string | undefined
+    let backupPath: string | undefined
+    let backedUp = false
+    let published = false
     let sceneCanvas: SceneCanvasResult | undefined
-    let image: string
-    let mask: string | undefined
-    if (sceneVariant) {
-      const sourceMaskPath = await this.createSourceMask(sourcePath, inputHash, assetId, context.signal)
-      sceneCanvas = await createSceneCanvas({
-        sourcePath,
-        maskPath: sourceMaskPath,
-        outputDir: resolve(this.outputDir, 'assets'),
-        assetSpec: parsed.assetSpec,
+    let promptId = ''
+    try {
+      backupDirectory = await mkdtemp(resolve(assetsDir, '.' + assetId + '-backup-'))
+      backupPath = resolve(backupDirectory, 'previous.png')
+      try {
+        await rename(outputPath, backupPath)
+        backedUp = true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      let image: string
+      let mask: string | undefined
+      if (sceneVariant) {
+        const sourceMaskPath = await this.createSourceMask(sourcePath, inputHash, assetId, context.signal)
+        sceneCanvas = await createSceneCanvas({
+          sourcePath,
+          maskPath: sourceMaskPath,
+          outputDir: attemptDirectory,
+          assetSpec: parsed.assetSpec,
+          width: size.width,
+          height: size.height,
+        })
+        throwIfAborted(context.signal)
+        image = await this.uploadImage(sceneCanvas.imagePath, context.signal)
+        mask = await this.uploadImage(sceneCanvas.maskPath, context.signal)
+      } else {
+        image = await this.uploadImage(sourcePath, context.signal)
+      }
+
+      // The scene model must not render copy: all headline/subline pixels are added locally below.
+      const positive = sceneVariant ? [
+        parsed.prompt.sceneBrief,
+        parsed.prompt.lightingBrief,
+        parsed.prompt.compositionBrief,
+        'Bright high-key airy background only; keep the protected product placeholder bright. Do not render plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
+        'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
+      ].join(' ') : [
+        parsed.prompt.positivePrompt.replace(/；用户文案：[^。]*/g, '').replace(/；副文案：[^。]*/g, ''),
+        ...parsed.prompt.subjectLocks,
+        'Do not render any text, letters, numbers, logo, watermark or price.',
+      ].join('；')
+      const sceneNegative = /[\u3400-\u9fff]/.test(parsed.prompt.negativePrompt)
+        ? 'low quality, blurry, underexposed'
+        : parsed.prompt.negativePrompt
+      const negative = sceneVariant
+        ? [
+          sceneNegative,
+          'text', 'letters', 'logo', 'watermark',
+          'extra product', 'duplicate product', 'altered product', 'changed pattern', 'distorted pattern',
+          'plant', 'branch', 'leaf', 'feather', 'stone', 'pedestal', 'vase', 'bouquet', 'dried flowers', 'decorative object', 'extra object',
+          'dark', 'gloomy', 'murky', 'depressing', 'underexposed',
+        ].join(', ')
+        : [parsed.prompt.negativePrompt, ...parsed.prompt.textExclusion, 'text', 'letters', 'logo', 'watermark'].join('，')
+      const input: ComfyWorkflowInput = {
+        image,
+        positive,
+        negative,
+        seed: parsed.seed ?? 1,
         width: size.width,
         height: size.height,
+        ...(mask === undefined ? {} : { mask }),
+        ...(sceneVariant ? { denoise: sceneVariant.denoise } : {}),
+      }
+      const prompt = buildComfyPrompt(workflow, input)
+      const queued = await this.requestJson('/prompt', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      }, context.signal) as JsonObject
+      const queuedPromptId = text(queued.prompt_id)
+      if (!queuedPromptId) throw new Error('ComfyUI prompt response did not contain prompt_id')
+      promptId = queuedPromptId
+
+      const deadline = Date.now() + this.pollTimeoutMs
+      let output: { filename: string; subfolder: string; type: string } | undefined
+      while (!output) {
+        throwIfAborted(context.signal)
+        if (Date.now() >= deadline) throw new Error('ComfyUI polling timed out after ' + this.pollTimeoutMs + 'ms')
+        let history: JsonObject
+        try {
+          history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, context.signal) as JsonObject
+          output = historyOutput(history, promptId)
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
+        }
+        if (!output) await delay(Math.min(this.pollIntervalMs, Math.max(0, deadline - Date.now())), context.signal)
+      }
+
+      const query = new URLSearchParams({ filename: output.filename, subfolder: output.subfolder, type: output.type })
+      const scene = await this.withRequest(context.signal, async (requestSignal) => {
+        const response = await this.fetchImpl(this.baseUrl + '/view?' + query.toString(), { method: 'GET', signal: requestSignal })
+        if (!response.ok) throw await this.responseError(response)
+        return Buffer.from(await response.arrayBuffer())
       })
       throwIfAborted(context.signal)
-      image = await this.uploadImage(sceneCanvas.imagePath, context.signal)
-      mask = await this.uploadImage(sceneCanvas.maskPath, context.signal)
-    } else {
-      image = await this.uploadImage(sourcePath, context.signal)
-    }
-
-    // The scene model must not render copy: all headline/subline pixels are added locally below.
-    const positive = sceneVariant ? [
-      parsed.prompt.sceneBrief,
-      parsed.prompt.lightingBrief,
-      parsed.prompt.compositionBrief,
-      'Bright high-key airy background only; keep the protected product placeholder bright. Do not render plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
-      'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
-    ].join(' ') : [
-      parsed.prompt.positivePrompt.replace(/；用户文案：[^。]*/g, '').replace(/；副文案：[^。]*/g, ''),
-      ...parsed.prompt.subjectLocks,
-      'Do not render any text, letters, numbers, logo, watermark or price.',
-    ].join('；')
-    const sceneNegative = /[\u3400-\u9fff]/.test(parsed.prompt.negativePrompt)
-      ? 'low quality, blurry, underexposed'
-      : parsed.prompt.negativePrompt
-    const negative = sceneVariant
-      ? [
-        sceneNegative,
-        'text', 'letters', 'logo', 'watermark',
-        'extra product', 'duplicate product', 'altered product', 'changed pattern', 'distorted pattern',
-        'plant', 'branch', 'leaf', 'feather', 'stone', 'pedestal', 'vase', 'bouquet', 'dried flowers', 'decorative object', 'extra object',
-        'dark', 'gloomy', 'murky', 'depressing', 'underexposed',
-      ].join(', ')
-      : [parsed.prompt.negativePrompt, ...parsed.prompt.textExclusion, 'text', 'letters', 'logo', 'watermark'].join('，')
-    const input: ComfyWorkflowInput = {
-      image,
-      positive,
-      negative,
-      seed: parsed.seed ?? 1,
-      width: size.width,
-      height: size.height,
-      ...(mask === undefined ? {} : { mask }),
-      ...(sceneVariant ? { denoise: sceneVariant.denoise } : {}),
-    }
-    const prompt = buildComfyPrompt(workflow, input)
-    const queued = await this.requestJson('/prompt', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-    }, context.signal) as JsonObject
-    const promptId = text(queued.prompt_id)
-    if (!promptId) throw new Error('ComfyUI prompt response did not contain prompt_id')
-
-    const deadline = Date.now() + this.pollTimeoutMs
-    let output: { filename: string; subfolder: string; type: string } | undefined
-    while (!output) {
-      throwIfAborted(context.signal)
-      if (Date.now() >= deadline) throw new Error('ComfyUI polling timed out after ' + this.pollTimeoutMs + 'ms')
-      let history: JsonObject
-      try {
-        history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, context.signal) as JsonObject
-        output = historyOutput(history, promptId)
-      } catch (error) {
-        if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
+      const scenePath = resolve(attemptDirectory, 'scene.png')
+      const stagedOutputPath = resolve(attemptDirectory, 'output.png')
+      await writeFile(scenePath, scene)
+      const gradedScenePath = sceneVariant ? await gradeSceneBackground({ scenePath, sceneId: sceneVariant.sceneId }) : scenePath
+      let textSourcePath = gradedScenePath
+      if (sceneCanvas) {
+        const composedPath = resolve(attemptDirectory, 'composed.png')
+        await compositeProductLayer({ scenePath: gradedScenePath, cleanScenePath: sceneCanvas.imagePath, productLayerPath: sceneCanvas.productLayerPath, outputPath: composedPath })
+        textSourcePath = composedPath
       }
-      if (!output) await delay(Math.min(this.pollIntervalMs, Math.max(0, deadline - Date.now())), context.signal)
+      const overlay = buildTextOverlay({
+        width: parsed.assetSpec.width,
+        height: parsed.assetSpec.height,
+        role: parsed.assetSpec.role,
+        ...(parsed.assetSpec.headline === undefined ? {} : { headline: parsed.assetSpec.headline }),
+        ...(parsed.assetSpec.subline === undefined ? {} : { subline: parsed.assetSpec.subline }),
+      })
+      await sharp(textSourcePath)
+        .resize(parsed.assetSpec.width, parsed.assetSpec.height, { fit: 'cover', position: 'attention' })
+        .composite([{ input: overlay }])
+        .png()
+        .toFile(stagedOutputPath)
+      throwIfAborted(context.signal)
+      await rename(stagedOutputPath, outputPath)
+      published = true
+    } catch (error) {
+      const cleanupErrors: unknown[] = []
+      if (published) {
+        try { await rm(outputPath, { force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+      }
+      if (backedUp && backupPath) {
+        try {
+          this.onBeforeRestorePreviousAsset(backupPath)
+          await rename(backupPath, outputPath)
+          backedUp = false
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError)
+        }
+      }
+      try { await rm(attemptDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+      if (backupDirectory && !backedUp) {
+        try { await rm(backupDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+      }
+      if (cleanupErrors.length > 0) {
+        const retainedBackup = backedUp && backupPath ? '; previous asset retained at ' + backupPath : ''
+        throw new AggregateError([error, ...cleanupErrors], 'ComfyProvider generation cleanup failed' + retainedBackup)
+      }
+      throw error
     }
 
-    const query = new URLSearchParams({ filename: output.filename, subfolder: output.subfolder, type: output.type })
-    const scene = await this.withRequest(context.signal, async (requestSignal) => {
-      const response = await this.fetchImpl(this.baseUrl + '/view?' + query.toString(), { method: 'GET', signal: requestSignal })
-      if (!response.ok) throw await this.responseError(response)
-      return Buffer.from(await response.arrayBuffer())
-    })
-    throwIfAborted(context.signal)
-
-    const assetsDir = resolve(this.outputDir, 'assets')
-    await mkdir(assetsDir, { recursive: true })
-    const scenePath = resolve(assetsDir, assetId + '-scene.png')
-    const outputPath = resolve(assetsDir, assetId + '.png')
-    await writeFile(scenePath, scene)
-    const gradedScenePath = sceneVariant ? await gradeSceneBackground({ scenePath, sceneId: sceneVariant.sceneId }) : scenePath
-    let textSourcePath = gradedScenePath
-    if (sceneCanvas) {
-      const composedPath = resolve(assetsDir, assetId + '-composed.png')
-      await compositeProductLayer({ scenePath: gradedScenePath, productLayerPath: sceneCanvas.productLayerPath, outputPath: composedPath })
-      textSourcePath = composedPath
+    const cleanupErrors: unknown[] = []
+    try { await rm(attemptDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    if (backupDirectory) {
+      try { await rm(backupDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     }
-    const overlay = buildTextOverlay({
-      width: parsed.assetSpec.width,
-      height: parsed.assetSpec.height,
-      role: parsed.assetSpec.role,
-      ...(parsed.assetSpec.headline === undefined ? {} : { headline: parsed.assetSpec.headline }),
-      ...(parsed.assetSpec.subline === undefined ? {} : { subline: parsed.assetSpec.subline }),
-    })
-    await sharp(textSourcePath)
-      .resize(parsed.assetSpec.width, parsed.assetSpec.height, { fit: 'cover', position: 'attention' })
-      .composite([{ input: overlay }])
-      .png()
-      .toFile(outputPath)
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'ComfyProvider post-publication cleanup failed; published asset retained at ' + outputPath + (backupDirectory ? '; backup retained at ' + backupDirectory : ''))
+    }
 
     return {
       assetId,
@@ -440,14 +563,19 @@ export class ComfyProvider implements ImageProvider {
       usage: { attempts: 1, successes: 1, cloudCalls: 0 },
       warnings: [
         'headline/subline 由本地 Sharp 后处理叠加；ComfyUI 仅生成无字场景图。',
-        ...(sceneCanvas ? ['场景蒙版白区覆盖率 ' + (sceneCanvas.maskCoverage * 100).toFixed(2) + '%；商品层已按 RMBG 商品蒙版在本地精确回贴。'] : []),
+        ...(sceneCanvas ? ['场景蒙版白区覆盖率 ' + (sceneCanvas.maskCoverage * 100).toFixed(2) + '%；商品层已按 RMBG 商品蒙版在本地精确回贴，用干净场景参考清除生成背景中的商品残影，并混合干净场景恢复背景层次，按场景色度与方向光进行本地重打光及边缘羽化。'] : []),
       ],
       provenance: {
         inputHashes: [inputHash],
         promptVersion: workflow.meta.id,
         createdAt: (context.now?.() ?? new Date()).toISOString(),
+        executionId: promptId,
+        requestHash: sha256(stableJson(parsed)),
+        workflowHash: sha256(stableJson(workflow)),
+        endpointOrigin: new URL(this.baseUrl).origin,
       },
     }
+    })
   }
 
   getCallCount(): number {

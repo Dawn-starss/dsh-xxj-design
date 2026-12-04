@@ -115,6 +115,64 @@ test('injected provider receives explicit cloud and upload authorization', async
   })
 })
 
+test('invalid prompt validation stops before provider generation', async () => {
+  await withFixture(async (directory, imagePath, directionChoice) => {
+    let calls = 0
+    const provider: ImageProvider = {
+      id: 'must-not-run',
+      capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: true },
+      healthcheck: async (): Promise<ProviderHealth> => ({ ok: true }),
+      generate: async (): Promise<GenerationResult> => {
+        calls += 1
+        throw new Error('provider must not be called')
+      },
+    }
+    await assert.rejects(runSharpPipeline({
+      imagePath,
+      outputDir: join(directory, 'invalid-prompt-out'),
+      categoryId: 'bag',
+      directionChoice,
+      mainCount: 1,
+      detailCount: 0,
+      includeWhiteBackground: false,
+      learningEnabled: false,
+      headline: '长度42cm',
+      provider,
+    }), /Prompt validation failed/)
+    assert.equal(calls, 0)
+  })
+})
+
+test('unconfirmed English material and craft claims stop before provider generation', async () => {
+  for (const headline of ['pure silver necklace', 'hand-made necklace', 'hand-crafted necklace', 'hand_made necklace', 'hand_crafted necklace']) {
+    await withFixture(async (directory, imagePath, directionChoice) => {
+      let calls = 0
+      const provider: ImageProvider = {
+        id: 'must-not-run-english-claim',
+        capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: true },
+        healthcheck: async (): Promise<ProviderHealth> => ({ ok: true }),
+        generate: async (): Promise<GenerationResult> => {
+          calls += 1
+          throw new Error('provider must not receive an unconfirmed English claim')
+        },
+      }
+      await assert.rejects(runSharpPipeline({
+        imagePath,
+        outputDir: join(directory, 'invalid-english-prompt-out'),
+        categoryId: 'bag',
+        directionChoice,
+        mainCount: 1,
+        detailCount: 0,
+        includeWhiteBackground: false,
+        learningEnabled: false,
+        headline,
+        provider,
+      }), /Prompt validation failed/)
+      assert.equal(calls, 0)
+    })
+  }
+})
+
 test('provider failure persists a usage-bearing failed attempt', async () => {
   await withFixture(async (directory, imagePath, directionChoice) => {
     const databasePath = join(directory, 'failed-attempt.db')

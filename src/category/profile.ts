@@ -105,8 +105,17 @@ export const BAG_CATEGORY_PROFILE = categoryProfileSchema.parse({
 export const GENERAL_ACCESSORY_PROFILE = categoryProfileSchema.parse({
   categoryId: 'general/accessory',
   attributeDictionary: ['风格', '材质', '颜色', '适用人群', '包装方式', '货号', '尺寸'],
-  materialTerms: [],
-  craftTerms: [],
+  materialTerms: [
+    '金属', '合金', '银', '纯银', '钢', '不锈钢', '铜', '铁', '铝', '钛', '水晶', '玻璃', '树脂', '陶瓷',
+    '皮革', '真皮', '牛皮', '帆布', '尼龙', '丝绸', '羊毛', '棉', '实木', '塑料', '硅胶',
+    'silver', 'sterling silver', 'pure silver', 'gold', 'brass', 'bronze', 'stainless steel', 'leather',
+    'crystal', 'wood', 'cotton', 'silk', 'nylon',
+  ],
+  craftTerms: [
+    '手工', '雕刻', '镂空', '编织', '刺绣', '镶嵌', '镀金', '电镀', '喷砂', '拉丝', '抛光', '做旧', '锤纹', '掐丝',
+    'handmade', 'hand made', 'hand-made', 'handcrafted', 'hand crafted', 'hand-crafted',
+    'engraved', 'woven', 'embroidered', 'plated', 'polished', 'hammered',
+  ],
   sceneTerms: ['日常使用', '礼物', '场景展示'],
   audienceTerms: [],
   priceBands: [{ min: 0, max: 10000, currency: 'CNY' }],

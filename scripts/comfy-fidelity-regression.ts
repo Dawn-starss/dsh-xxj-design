@@ -19,7 +19,6 @@ import {
   type FidelityManualReview,
   type FidelityPipelineResult,
   type FidelityReport,
-  type FidelityReviewsFile,
 } from '../src/evaluation/fidelity.ts'
 
 interface CliOptions {

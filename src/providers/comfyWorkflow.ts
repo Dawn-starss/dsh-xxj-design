@@ -44,7 +44,7 @@ export type ComfyWorkflowInput = {
   denoise?: number;
 };
 
-function assertWorkflow(workflow: ComfyWorkflowDefinition): void {
+export function assertComfyWorkflow(workflow: ComfyWorkflowDefinition): void {
   if (!workflow || !workflow.meta || !workflow.prompt || typeof workflow.prompt !== "object") {
     throw new Error("Invalid ComfyUI workflow: expected meta and prompt");
   }
@@ -108,10 +108,14 @@ function sameConnection(value: unknown, nodeId: string): boolean {
   return Array.isArray(value) && value.length === 2 && value[0] === nodeId && value[1] === 0;
 }
 
-export async function loadComfyWorkflow(path: string): Promise<ComfyWorkflowDefinition> {
-  const workflow = JSON.parse(await readFile(path, "utf8")) as ComfyWorkflowDefinition;
-  assertWorkflow(workflow);
+export function parseComfyWorkflow(bytes: string | Uint8Array): ComfyWorkflowDefinition {
+  const workflow = JSON.parse(typeof bytes === "string" ? bytes : Buffer.from(bytes).toString("utf8")) as ComfyWorkflowDefinition;
+  assertComfyWorkflow(workflow);
   return workflow;
+}
+
+export async function loadComfyWorkflow(path: string): Promise<ComfyWorkflowDefinition> {
+  return parseComfyWorkflow(await readFile(path, "utf8"));
 }
 
 function assertDimension(value: number, name: string): void {
@@ -148,7 +152,7 @@ export function buildComfyPrompt(
   workflow: ComfyWorkflowDefinition,
   input: ComfyWorkflowInput,
 ): Record<string, unknown> {
-  assertWorkflow(workflow);
+  assertComfyWorkflow(workflow);
   if (typeof input.image !== "string" || input.image.trim() === "") {
     throw new Error("image is required");
   }

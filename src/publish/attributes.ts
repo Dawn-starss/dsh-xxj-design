@@ -1,3 +1,4 @@
+import { isConfirmedFact } from '../core/facts.ts'
 import type {
   AttributeCandidate,
   AttributeDecision,
@@ -45,6 +46,7 @@ export function buildAttributeCandidates(input: BuildAttributeCandidatesInput): 
     if (definition.deprecated) continue
     const keys = candidateKeys(definition)
     const best = input.productFacts.facts
+      .filter((fact) => isConfirmedFact(fact))
       .filter((fact) => keys.includes(normalize(fact.key)))
       .sort((left, right) => factRank(right) - factRank(left))[0]
     if (!best) continue

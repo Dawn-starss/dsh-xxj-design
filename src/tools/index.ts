@@ -1,6 +1,6 @@
 import type { CollectionStore, FreshnessResult, CachedProduct, ProductSnapshotInput, IngestSnapshotResult, CollectionQueueRecord } from '../collection/index.ts'
 import type { LearningStore, RecordLearningEventInput, RecordStyleFeedbackInput } from '../learning/store.ts'
-import type { LearningEvent, StyleFeedback, StylePlanningContext, AssetSpec, ProductFacts, CategoryProfile, StructuredPrompt, AttributeCandidate, AttributeDecision, SkuClassification, SkuClassificationDecision, PublishPreflightReport, ReviewReport } from '../core/types.ts'
+import type { LearningEvent, StyleFeedback, StylePlanningContext, AssetSpec, ProductFacts, CategoryProfile, StructuredPrompt, AttributeCandidate, AttributeDecision, SkuClassification, PublishPreflightReport, ReviewReport } from '../core/types.ts'
 import type { AnalyzeProductImageInput, LocalImageAnalysis } from '../product/imageAnalysis.ts'
 import type { PlanAssetsOptions } from '../strategy/assetPlanner.ts'
 import type { BuildAttributeCandidatesInput } from '../publish/attributes.ts'
@@ -20,12 +20,19 @@ export type ToolName =
   | 'analyze_product' | 'plan_assets' | 'build_prompt' | 'read_learning_context'
   | 'select_workflow' | 'run_generation' | 'review_output' | 'build_attribute_candidates'
   | 'confirm_attributes' | 'classify_skus' | 'publish_preflight' | 'record_feedback' | 'collect_taobao'
+  | 'intake_agent_images' | 'group_agent_images' | 'analyze_agent_products' | 'sample_agent_directions'
+  | 'plan_agent_delivery' | 'ask_agent_user_once' | 'submit_agent_user_answers'
+  | 'start_agent_production' | 'complete_agent_production' | 'review_agent_assets' | 'package_agent_assets'
+
+export interface ToolExecutionContext {
+  readonly signal?: AbortSignal | undefined
+}
 
 export interface ToolDefinition<I = unknown, O = unknown> {
   readonly name: ToolName
   readonly description: string
   readonly sideEffects: 'none' | 'local-read' | 'local-write' | 'injected-side-effect'
-  readonly execute: (input: I) => O | Promise<O>
+  readonly execute: (input: I, context?: ToolExecutionContext) => O | Promise<O>
 }
 
 export interface AnalyzeProductToolInput extends AnalyzeProductImageInput {
@@ -274,4 +281,10 @@ const definitions: ToolDefinition[] = [
 export const TOOL_DEFINITIONS: readonly ToolDefinition[] = definitions
 export const TOOL_NAMES = Object.freeze(definitions.map((definition) => definition.name))
 
+export * from './agentIntake.ts'
+export * from './agentAnalysis.ts'
+export * from './agentDirectionSamples.ts'
+export * from './agentDelivery.ts'
+export * from './agentQuestions.ts'
+export * from './agentProduction.ts'
 export type { RecordLearningEventInput, RecordStyleFeedbackInput }

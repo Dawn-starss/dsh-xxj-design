@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { sha256 } from '../core/hash.ts'
+import { isConfirmedFact } from '../core/facts.ts'
 import type { CategoryProfile, ProductFacts } from '../core/types.ts'
 
 export const DIRECTION_CANDIDATES_SCHEMA_VERSION = 1
@@ -103,7 +104,7 @@ function unique(values: string[]): string[] {
 function confirmedFactKeys(facts: ProductFacts, profile: CategoryProfile): string[] {
   const prohibited = unique([...facts.forbiddenClaims, ...profile.prohibitedClaims])
   return facts.facts
-    .filter((fact) => fact.source !== 'inferred' && fact.confidence !== 'low' && !fact.requiresUserConfirmation)
+    .filter(isConfirmedFact)
     .filter((fact) => !prohibited.some((claim) => fact.value.toLowerCase().includes(claim.toLowerCase())))
     .filter((fact) => !['image.', 'source.', 'analysis.', 'file.'].some((prefix) => fact.key.toLowerCase().startsWith(prefix)))
     .map((fact) => fact.key.trim())

@@ -62,6 +62,15 @@ test('FakeProvider is deterministic and idempotent by request key', async () => 
   assert.equal(first.provenance.createdAt, '2026-12-01T00:00:00.000Z')
 })
 
+test('FakeProvider rejects an idempotency key reused with a different request', async () => {
+  const provider = new FakeProvider()
+  const context = { now: () => new Date('2026-12-01T00:00:00.000Z') }
+  await provider.generate(makeRequest('request-1'), context)
+  const changed = { ...makeRequest('request-1'), seed: 8 }
+  await assert.rejects(provider.generate(changed, context), /idempotencyKey reused with a different request: request-1/)
+  assert.equal(provider.getCallCount(), 1)
+})
+
 test('FakeProvider counts distinct requests separately', async () => {
   const provider = new FakeProvider()
   await provider.generate(makeRequest('request-1'), {})

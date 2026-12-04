@@ -156,7 +156,12 @@ export async function reviewAsset(assetSpec: AssetSpec, outputPath: string): Pro
     const reference = join(dirname(outputPath), assetSpec.id + '-product-layer.png')
     try {
       await access(reference)
-      const metrics = await assessSceneFusion({ imagePath: outputPath, productLayerPath: reference })
+      // Fusion is defined on the composed scene before final resizing and text
+      // post-processing. The product layer shares that exact pixel grid.
+      const composed = join(dirname(outputPath), assetSpec.id + '-composed.png')
+      let fusionImagePath = outputPath
+      try { await access(composed); fusionImagePath = composed } catch { /* older artifacts may not retain the composed image */ }
+      const metrics = await assessSceneFusion({ imagePath: fusionImagePath, productLayerPath: reference })
       addIssue(issues, 'info', 'scene-fusion-metrics', '本地融合指标（越高越好：阴影存在/尺度合理；越低越好：边缘污染）' + JSON.stringify(metrics), assetSpec.id)
       if (metrics.shadowPresence < 0.18) addIssue(issues, 'warning', 'scene-shadow-missing', '未检测到足够接触阴影：暗像素占比 ' + (metrics.shadowDarkPixelRatio * 100).toFixed(1) + '% < 12%，商品可能呈贴图感', assetSpec.id)
       if (metrics.edgePollution > 0.35) addIssue(issues, 'warning', 'scene-edge-pollution', '商品边缘背景匹配或外侧色晕偏高：' + (metrics.edgePollution * 100).toFixed(1) + '% > 35%', assetSpec.id)

@@ -73,6 +73,97 @@ test('injected AI adapter authors descriptive fields without changing fact locks
   assert.ok(result.prompt.subjectLocks.includes('材质: 银'))
 })
 
+test('AI adapter receives only confirmed facts and no observed visuals', async () => {
+  const value = input()
+  value.productFacts.facts.push({ key: 'image.dominant_colors', value: '水晶紫', source: 'image', confidence: 'low', evidenceRefs: ['source:img1'], requiresUserConfirmation: true })
+  let received: PromptBuildInput | undefined
+  const adapter: PromptAIAdapter = { id: 'sanitized-input-adapter', build: async (adapterInput) => {
+    received = adapterInput
+    return { positivePrompt: '材质: 银; 尺寸: 42cm; 轻盈项链; 日常搭配', negativePrompt: 'no text',
+      sceneBrief: 'clean studio', lightingBrief: 'soft light', compositionBrief: 'centered', colorBrief: 'neutral',
+      controlHints: [], reasoningSummary: 'confirmed facts only' }
+  } }
+  const result = await buildPrompt(value, { adapter, now: fixedNow })
+  assert.equal(result.generation.mode, 'ai')
+  assert.deepEqual(received?.productFacts.observedVisuals, [])
+  assert.deepEqual(received?.productFacts.facts.map((fact) => fact.key), ['材质', '尺寸'])
+  assert.equal(value.productFacts.observedVisuals.length, 1)
+  assert.equal(value.productFacts.facts.length, 3)
+})
+
+test('AI adapter cannot copy unconfirmed observations or invent sensitive claims under a general profile', async () => {
+  for (const positivePrompt of [
+    '纯银材质；轻盈项链；日常搭配',
+    '铂金材质；轻盈项链；日常搭配',
+    '牛皮材质；轻盈项链；日常搭配',
+    '水晶紫；轻盈项链；日常搭配',
+  ]) {
+    const value = input()
+    value.categoryProfile = getCategoryProfile()
+    value.productFacts.facts = [{ key: 'image.dominant_colors', value: '水晶紫', source: 'image', confidence: 'low', evidenceRefs: ['source:img1'], requiresUserConfirmation: true }]
+    value.assetSpec.requiredFacts = []
+    value.productFacts.observedVisuals = ['纯银']
+    const adapter: PromptAIAdapter = { id: 'unconfirmed-claim-adapter', build: async () => ({
+      positivePrompt, negativePrompt: '', sceneBrief: 'x', lightingBrief: 'x',
+      compositionBrief: 'x', colorBrief: '水晶紫', controlHints: [], reasoningSummary: 'bad',
+    }) }
+    const result = await buildPrompt(value, { adapter, now: fixedNow })
+    assert.equal(result.generation.mode, 'local-rules')
+    assert.match(result.generation.fallbackReason!, /未确认视觉观察|未确认事实|未确认敏感宣称/)
+    assert.equal(result.validation.valid, true)
+  }
+})
+
+test('general profile rejects English sensitive claims from an AI adapter', async () => {
+  for (const positivePrompt of [
+    'pure silver necklace; 轻盈项链; 日常搭配',
+    'sterling silver necklace; 轻盈项链; 日常搭配',
+    'gold necklace; 轻盈项链; 日常搭配',
+    'brass necklace; 轻盈项链; 日常搭配',
+    'stainless steel necklace; 轻盈项链; 日常搭配',
+    'leather necklace; 轻盈项链; 日常搭配',
+    'handmade necklace; 轻盈项链; 日常搭配',
+    'hand-made necklace; 轻盈项链; 日常搭配',
+    'hand-crafted necklace; 轻盈项链; 日常搭配',
+    'hand_made necklace; 轻盈项链; 日常搭配',
+    'hand_crafted necklace; 轻盈项链; 日常搭配',
+  ]) {
+    const value = input()
+    value.categoryProfile = getCategoryProfile()
+    value.productFacts.facts = []
+    value.productFacts.observedVisuals = []
+    value.assetSpec.requiredFacts = []
+    const adapter: PromptAIAdapter = { id: 'english-claim-adapter', build: async () => ({
+      positivePrompt, negativePrompt: '', sceneBrief: 'x', lightingBrief: 'x',
+      compositionBrief: 'x', colorBrief: 'warm neutral', controlHints: [], reasoningSummary: 'bad',
+    }) }
+    const result = await buildPrompt(value, { adapter, now: fixedNow })
+    assert.equal(result.generation.mode, 'local-rules')
+    assert.match(result.generation.fallbackReason!, /未确认敏感宣称/)
+    assert.equal(result.validation.valid, true)
+  }
+})
+
+test('category term matching respects ASCII word boundaries for legitimate prose', async () => {
+  for (const positivePrompt of [
+    'golden hour lighting; 轻盈项链; 日常搭配',
+    'silvery highlights; 轻盈项链; 日常搭配',
+  ]) {
+    const value = input()
+    value.categoryProfile = getCategoryProfile()
+    value.productFacts.facts = []
+    value.productFacts.observedVisuals = []
+    value.assetSpec.requiredFacts = []
+    const adapter: PromptAIAdapter = { id: 'legitimate-prose-adapter', build: async () => ({
+      positivePrompt, negativePrompt: '', sceneBrief: 'x', lightingBrief: 'x',
+      compositionBrief: 'x', colorBrief: 'warm neutral', controlHints: [], reasoningSummary: 'legitimate prose',
+    }) }
+    const result = await buildPrompt(value, { adapter, now: fixedNow })
+    assert.equal(result.generation.mode, 'ai')
+    assert.equal(result.validation.valid, true)
+  }
+})
+
 test('AI forbidden claims are rejected and fallback is explicitly uncertain', async () => {
   const adapter: PromptAIAdapter = { id: 'bad-adapter', build: async () => ({
     positivePrompt: '永不褪色', negativePrompt: '', sceneBrief: 'x', lightingBrief: 'x',
@@ -107,6 +198,27 @@ test('adapter exceptions and malformed output both fall back without API depende
     assert.ok(result.generation.fallbackReason)
     assert.equal(result.validation.valid, true)
   }
+})
+
+test('observed visuals cannot authorize unsupported category or numeric claims', () => {
+  const value = input()
+  value.productFacts.facts = []
+  value.assetSpec.requiredFacts = []
+  value.productFacts.observedVisuals = ['纯银材质', '长度42cm']
+  const prompt = buildStructuredPrompt(value.assetSpec, value.productFacts, value.categoryProfile)
+  prompt.positivePrompt += '；纯银材质；长度42cm'
+  const validation = validatePromptFacts(value, prompt, fixedNow())
+  assert.equal(validation.valid, false)
+  assert.ok(validation.issues.some((issue) => issue.code === 'UNCONFIRMED_CATEGORY_TERM'))
+  assert.ok(validation.issues.some((issue) => issue.code === 'UNSUPPORTED_NUMERIC_CLAIM'))
+})
+
+test('unconfirmed dominant colors stay out of prompt color guidance', () => {
+  const value = input()
+  value.productFacts.facts.push({ key: 'image.dominant_colors', value: '水晶紫', source: 'image', confidence: 'low', evidenceRefs: ['source:img1'], requiresUserConfirmation: true })
+  const prompt = buildStructuredPrompt(value.assetSpec, value.productFacts, value.categoryProfile)
+  assert.equal(prompt.colorBrief.includes('水晶紫'), false)
+  assert.equal(prompt.positivePrompt.includes('水晶紫'), false)
 })
 
 test('required unconfirmed facts and unsupported locks cannot silently pass validation', async () => {

@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { sha256 } from '../core/hash.ts'
+import { deterministicId, stableJson } from '../core/ids.ts'
 import { getFreshnessStatus } from './freshness.ts'
 import { applyCollectionSchema } from './schema.ts'
 import { decideRunningOutcome, type RetryPolicy } from './stateMachine.ts'
@@ -87,23 +88,6 @@ export interface RecordResearchNoteInput {
 }
 
 type Row = Record<string, unknown>
-
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize)
-  if (value !== null && typeof value === 'object') {
-    const source = value as Record<string, unknown>
-    return Object.fromEntries(Object.keys(source).sort().filter((key) => source[key] !== undefined).map((key) => [key, canonicalize(source[key])]))
-  }
-  return value
-}
-
-function stableJson(value: unknown): string {
-  return JSON.stringify(canonicalize(value))
-}
-
-function deterministicId(prefix: string, value: unknown): string {
-  return prefix + '_' + sha256(stableJson(value))
-}
 
 function text(row: Row, key: string): string { return String(row[key]) }
 function optionalText(row: Row, key: string): string | undefined { return row[key] == null ? undefined : String(row[key]) }

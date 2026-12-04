@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as api from '../src/index.ts'
 import * as collectionApi from '../src/collection/index.ts'
@@ -19,8 +22,59 @@ test('package entry points and scene APIs are publicly exported', () => {
   assert.equal(typeof api.getSceneVariantForRole, 'function')
   assert.equal(typeof api.buildPrompt, 'function')
   assert.equal(typeof api.generateBatch, 'function')
+  assert.equal(typeof api.SeedreamImagesTransport, 'function')
+  assert.equal(typeof api.renderSeedreamPrompt, 'function')
+  assert.equal(typeof api.requestSeedreamImageSize, 'function')
+  for (const name of [
+    'createAgentTaskState',
+    'transitionAgentTask',
+    'selectDirectionFromRealSamples',
+    'canStartAgentProduction',
+    'getNextAgentTaskAction',
+    'askUserOnce',
+    'submitUserAnswers',
+    'buildAgentPackageManifest',
+    'createAgentTaskId',
+    'restoreAgentTaskState',
+    'migrateAgentTaskStateFromV6',
+    'migrateAgentTaskStateFromV7',
+    'produceVerifiedAgentDirectionSampleSet',
+    'verifyAgentDirectionSampleEvidence',
+    'verifyDirectionSampleReviews',
+    'verifySourceImages',
+    'verifyAgentAssetReferences',
+    'runAgentProduction',
+    'createAgentZipPackage',
+    'createAgentPackageDirectory',
+    'verifyAgentPackagePath',
+    'verifyAgentPackagePathSync',
+    'assertTrustedAgentTaskState',
+    'analyzeAgentProductGroups',
+    'normalizeAgentProductAnalyses',
+    'intakeAgentImages',
+    'createAgentTaskFromImages',
+    'groupAgentProducts',
+    'groupAgentProductsWithSemanticGrouper',
+    'intakeVerifiedSourceImages',
+    'createAgentTaskStateFromVerifiedSourceImages',
+    'FileAgentTaskStateStore',
+    'MemoryAgentTaskStateAnchor',
+  ] as const) {
+    assert.equal(typeof api[name], 'function', 'missing public agent API: ' + name)
+  }
+  assert.equal(api.LEGACY_AGENT_TASK_SCHEMA_VERSION, 6)
+  assert.equal(api.PREVIOUS_AGENT_TASK_SCHEMA_VERSION, 7)
+  assert.equal(api.AGENT_DIRECTION_SAMPLE_EVIDENCE_SCHEMA_VERSION, 1)
+  assert.equal(typeof api.tools.createAgentIntakeTools, 'function')
+  assert.equal(typeof api.tools.createAgentAnalysisTools, 'function')
+  assert.equal(typeof api.tools.createAgentDirectionSampleTools, 'function')
+  assert.equal(typeof api.tools.createAgentQuestionTools, 'function')
+  assert.equal(typeof api.tools.createAgentProductionTools, 'function')
   assert.equal(typeof collectionApi.runOfflineCollectionPipeline, 'function')
   assert.equal(typeof api.runOfflineCollectionPipeline, 'function')
+  assert.equal(typeof api.canonicalize, 'function')
+  assert.equal(typeof api.stableJson, 'function')
+  assert.equal(typeof api.deterministicId, 'function')
 })
 
 test('package distribution includes built entry points and builds before packing', () => {
@@ -30,6 +84,48 @@ test('package distribution includes built entry points and builds before packing
   assert.ok(files.includes('README.md'))
   assert.ok(files.includes('SKILL.md'))
   assert.equal(scripts.prepack, 'npm run build')
+})
+
+test('npm pack uses an isolated temporary build and contains every public runtime entry point', () => {
+  const projectRoot = fileURLToPath(new URL('..', import.meta.url))
+  const workspace = mkdtempSync(join(tmpdir(), 'dsh-xxj-design-pack-'))
+  const staging = join(workspace, 'package')
+  const destination = join(workspace, 'tarballs')
+  try {
+    mkdirSync(staging)
+    mkdirSync(destination)
+    for (const entry of ['package.json', 'README.md', 'SKILL.md']) {
+      cpSync(join(projectRoot, entry), join(staging, entry))
+    }
+
+    const tscCli = fileURLToPath(new URL('../node_modules/typescript/bin/tsc', import.meta.url))
+    execFileSync(process.execPath, [tscCli, '-p', join(projectRoot, 'tsconfig.build.json'), '--outDir', join(staging, 'dist')], {
+      cwd: projectRoot,
+      timeout: 120000,
+      stdio: 'pipe',
+    })
+
+    const npmCli = process.env.npm_execpath
+    const command = npmCli ? process.execPath : (process.platform === 'win32' ? 'npm.cmd' : 'npm')
+    const args = npmCli
+      ? [npmCli, 'pack', '--ignore-scripts', '--json', '--pack-destination', destination]
+      : ['pack', '--ignore-scripts', '--json', '--pack-destination', destination]
+    const output = execFileSync(command, args, {
+      cwd: staging,
+      encoding: 'utf8',
+      timeout: 120000,
+      ...(npmCli ? {} : { shell: true }),
+    })
+    const [packed] = JSON.parse(output) as { filename: string; files: { path: string }[] }[]
+    assert.ok(packed)
+    const paths = new Set(packed.files.map((file) => file.path))
+    for (const entry of ['dist/index.js', 'dist/index.d.ts', 'dist/tools/index.js', 'dist/tools/index.d.ts', 'dist/collection/index.js', 'dist/collection/index.d.ts', 'README.md', 'SKILL.md']) {
+      assert.ok(paths.has(entry), 'missing packed entry: ' + entry)
+    }
+    assert.ok(statSync(join(destination, packed.filename)).size > 0)
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
+  }
 })
 
 test('skill metadata is machine-readable and keeps the offline boundary explicit', () => {

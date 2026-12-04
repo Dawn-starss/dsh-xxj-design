@@ -7,9 +7,12 @@ import { analyzeProductImage, toProductFacts } from './product/imageAnalysis.ts'
 import { getCategoryProfile } from './category/profile.ts'
 import { buildSalesStrategy } from './strategy/salesStrategy.ts'
 import { buildDirectionCandidates } from './strategy/directionCandidates.ts'
+import { CloudProvider } from './providers/cloudProvider.ts'
+import { SeedreamImagesTransport } from './providers/seedreamTransport.ts'
 
 const { values } = parseArgs({
   options: {
+    help: { type: 'boolean', short: 'h' },
     image: { type: 'string' },
     category: { type: 'string' },
     out: { type: 'string' },
@@ -28,6 +31,13 @@ const { values } = parseArgs({
     'require-direction-choice': { type: 'boolean' },
     'style-feedback': { type: 'string' },
     provider: { type: 'string' },
+    'allow-cloud': { type: 'boolean' },
+    'allow-upload': { type: 'boolean' },
+    'max-cloud-calls': { type: 'string' },
+    'seedream-base-url': { type: 'string' },
+    'seedream-model': { type: 'string' },
+    'seedream-api-key-env': { type: 'string' },
+    'seedream-timeout-ms': { type: 'string' },
     mode: { type: 'string' },
     'refine-asset': { type: 'string' },
     'comfyui-url': { type: 'string' },
@@ -43,6 +53,11 @@ const { values } = parseArgs({
     analyze: { type: 'boolean' },
   },
 })
+
+if (values.help) {
+  console.log('Usage: npm run cli -- --image <path> [--category <id>] --out <dir> [--provider sharp|comfyui|auto|seedream] [--mode explore|production|refine] [--refine-asset <id>] [--allow-cloud --allow-upload --max-cloud-calls N] [--seedream-base-url <url>] [--seedream-model <model>] [--seedream-api-key-env <name>] [--seedream-timeout-ms <ms>] [--direction-choice <json>]')
+  process.exit(0)
+}
 
 function parseDirectionChoice(value: string | undefined): SharpPipelineInput['directionChoice'] {
   if (!value) return undefined
@@ -96,8 +111,8 @@ function parsePipelineMode(value: string | undefined): NonNullable<SharpPipeline
 
 function parseProviderMode(value: string | undefined): SharpPipelineInput['providerMode'] {
   if (value === undefined) return 'sharp'
-  if (value === 'sharp' || value === 'comfyui' || value === 'auto') return value
-  throw new Error('--provider must be sharp, comfyui, or auto')
+  if (value === 'sharp' || value === 'comfyui' || value === 'auto' || value === 'seedream') return value
+  throw new Error('--provider must be sharp, comfyui, auto, or seedream')
 }
 
 function parsePositiveInteger(value: string | undefined, name: string): number | undefined {
@@ -109,7 +124,7 @@ function parsePositiveInteger(value: string | undefined, name: string): number |
 
 const image = typeof values.image === 'string' ? values.image : undefined
 if (!image) {
-  console.error('Usage: npm run cli -- --image <path> [--category <id>] --out <dir> [--provider sharp|comfyui|auto] [--mode explore|production|refine] [--refine-asset <id>] [--comfyui-url <url>] [--comfyui-workflow <path>] [--scene-variants] [--scene-workflow <path>] [--publish-input <publish.json>] [--headline <text>] [--subline <text>] [--direction-choice <json>] [--title-candidate <id>] [--selling-point-candidate <id>] [--require-direction-choice] [--batch-concurrency N] [--batch-stop-on-error]')
+  console.error('Usage: npm run cli -- --image <path> [--category <id>] --out <dir> [--provider sharp|comfyui|auto|seedream] [--mode explore|production|refine] [--refine-asset <id>] [--comfyui-url <url>] [--comfyui-workflow <path>] [--scene-variants] [--scene-workflow <path>] [--allow-cloud --allow-upload --max-cloud-calls N] [--seedream-base-url <url>] [--seedream-model <model>] [--seedream-api-key-env <name>] [--seedream-timeout-ms <ms>] [--publish-input <publish.json>] [--headline <text>] [--subline <text>] [--direction-choice <json>] [--title-candidate <id>] [--selling-point-candidate <id>] [--require-direction-choice] [--batch-concurrency N] [--batch-stop-on-error]')
   console.error('       npm run cli -- --image <path> --analyze')
   process.exitCode = 1
 } else if (values.analyze) {
@@ -148,6 +163,36 @@ if (!image) {
       const providerPollIntervalMs = parsePositiveInteger(typeof values['provider-poll-interval-ms'] === 'string' ? values['provider-poll-interval-ms'] : undefined, '--provider-poll-interval-ms')
       const providerPollTimeoutMs = parsePositiveInteger(typeof values['provider-poll-timeout-ms'] === 'string' ? values['provider-poll-timeout-ms'] : undefined, '--provider-poll-timeout-ms')
       const batchConcurrency = parsePositiveInteger(typeof values['batch-concurrency'] === 'string' ? values['batch-concurrency'] : undefined, '--batch-concurrency')
+      const allowCloud = values['allow-cloud'] === true
+      const allowUpload = values['allow-upload'] === true
+      const maxCloudCalls = parsePositiveInteger(typeof values['max-cloud-calls'] === 'string' ? values['max-cloud-calls'] : undefined, '--max-cloud-calls')
+      const seedreamBaseUrl = typeof values['seedream-base-url'] === 'string' ? values['seedream-base-url'] : process.env.SEEDREAM_BASE_URL ?? 'http://127.0.0.1:3425/v1'
+      const seedreamModel = typeof values['seedream-model'] === 'string' ? values['seedream-model'] : process.env.SEEDREAM_MODEL ?? 'volcengine/doubao-seedream-4-0-20260415'
+      const seedreamApiKeyEnv = typeof values['seedream-api-key-env'] === 'string' ? values['seedream-api-key-env'] : 'SEEDREAM_API_KEY'
+      const seedreamTimeoutMs = parsePositiveInteger(typeof values['seedream-timeout-ms'] === 'string' ? values['seedream-timeout-ms'] : undefined, '--seedream-timeout-ms')
+      const seedreamOptionsProvided = allowCloud || allowUpload || maxCloudCalls !== undefined ||
+        typeof values['seedream-base-url'] === 'string' || typeof values['seedream-model'] === 'string' ||
+        typeof values['seedream-api-key-env'] === 'string' || seedreamTimeoutMs !== undefined
+      if (providerMode !== 'seedream' && seedreamOptionsProvided) {
+        throw new Error('Seedream cloud options require --provider seedream')
+      }
+      let seedreamProvider: SharpPipelineInput['provider']
+      if (providerMode === 'seedream' && mode !== 'explore') {
+        if (!allowCloud || !allowUpload) {
+          throw new Error('Seedream generation requires both --allow-cloud and --allow-upload')
+        }
+        if (maxCloudCalls === undefined) throw new Error('Seedream generation requires an explicit --max-cloud-calls budget')
+        const apiKey = process.env[seedreamApiKeyEnv]
+        if (!apiKey) throw new Error('Seedream API key is missing from environment variable ' + seedreamApiKeyEnv)
+        const transport = new SeedreamImagesTransport({
+          baseUrl: seedreamBaseUrl,
+          model: seedreamModel,
+          apiKey,
+          outputDirectory: out,
+          ...(seedreamTimeoutMs !== undefined ? { requestTimeoutMs: seedreamTimeoutMs } : {}),
+        })
+        seedreamProvider = new CloudProvider({ id: 'seedream', model: seedreamModel, transport, maxBatch: 1 })
+      }
       const directionChoice = parseDirectionChoice(typeof values['direction-choice'] === 'string' ? values['direction-choice'] : undefined)
       const styleFeedback = parseStyleFeedback(typeof values['style-feedback'] === 'string' ? values['style-feedback'] : undefined)
       const result = await runSharpPipeline({
@@ -169,7 +214,8 @@ if (!image) {
         ...(providerRequestTimeoutMs !== undefined ? { providerRequestTimeoutMs } : {}),
         ...(providerPollIntervalMs !== undefined ? { providerPollIntervalMs } : {}),
         ...(providerPollTimeoutMs !== undefined ? { providerPollTimeoutMs } : {}),
-        ...(values['no-fallback'] || values['scene-variants'] ? { fallbackToSharp: false } : {}),
+        ...(values['no-fallback'] || values['scene-variants'] || providerMode === 'seedream' ? { fallbackToSharp: false } : {}),
+        ...(seedreamProvider && maxCloudCalls !== undefined ? { provider: seedreamProvider, allowCloud: true, allowUpload: true, maxCloudCalls } : {}),
         ...(publishInput ? { publishInput } : {}),
         ...(typeof values['data-dir'] === 'string' ? { dataDir: values['data-dir'] } : {}),
         ...(typeof values.database === 'string' ? { databasePath: values.database } : {}),
@@ -203,6 +249,7 @@ if (!image) {
         reviewPassed: result.reviews.filter((review) => review.status === 'passed').length,
         reviewFailed: failed,
         providerMode: result.providerMode,
+        cloudAuthorization: { allowCloud, allowUpload, maxCloudCalls: maxCloudCalls ?? null },
         sceneVariants: values['scene-variants'] ?? false,
         attempts: result.usage.attempts,
         successes: result.usage.successes,

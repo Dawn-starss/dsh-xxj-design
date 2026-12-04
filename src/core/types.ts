@@ -1,3 +1,5 @@
+import type { ComfyWorkflowDefinition } from '../providers/comfyWorkflow.ts'
+
 export type AssetKind = 'main' | 'detail'
 
 export type FactSource = 'user' | 'image' | 'reference' | 'inferred'
@@ -257,6 +259,10 @@ export interface GenerationResult {
     inputHashes: string[]
     promptVersion: string
     createdAt: string
+    executionId?: string | undefined
+    requestHash?: string | undefined
+    workflowHash?: string | undefined
+    endpointOrigin?: string | undefined
   }
 }
 
@@ -383,6 +389,9 @@ export interface ProviderHealth {
 export interface ProviderContext {
   signal?: AbortSignal | undefined
   now?: (() => Date) | undefined
+  workflow?: ComfyWorkflowDefinition | undefined
+  workflowPath?: string | undefined
+  comfyBaseUrl?: string | undefined
 }
 
 export interface ImageProvider {

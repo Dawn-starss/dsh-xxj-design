@@ -8,15 +8,23 @@ export interface SceneRealismOptions {
   contactShadow: { opacity: number; blur: number; offsetX: number; offsetY: number }
   ambientOcclusion: { strength: number; radius: number }
   colorBleed: { strength: number; radius: number }
+  productRelight: { strength: number; sceneTint: number; directional: number; gamma: number; lightWrap: number }
+  /** Blend the deterministic clean scene back in to restore depth and material texture. */
+  backgroundTextureBlend: number
+  /** Radius for anti-aliased product-edge feathering; opaque interior pixels stay protected. */
+  edgeFeather: number
   /** Grounding-only perspective: widens/flattens the shadow without warping the product. */
   scalePerspective: { strength: number; skew: number }
 }
 
 export const DEFAULT_SCENE_REALISM: SceneRealismOptions = {
   enabled: true,
-  contactShadow: { opacity: 0.28, blur: 0.018, offsetX: 0.012, offsetY: 0.008 },
-  ambientOcclusion: { strength: 0.42, radius: 6 },
+  contactShadow: { opacity: 0.34, blur: 0.022, offsetX: 0.016, offsetY: 0.010 },
+  ambientOcclusion: { strength: 0.55, radius: 5 },
   colorBleed: { strength: 0.18, radius: 5 },
+  productRelight: { strength: 0.75, sceneTint: 0.9, directional: 0.2, gamma: 0.96, lightWrap: 0.16 },
+  backgroundTextureBlend: 0.15,
+  edgeFeather: 1,
   scalePerspective: { strength: 0.55, skew: 0.12 },
 }
 
@@ -456,6 +464,15 @@ export function resolveSceneRealism(options: DeepPartial<SceneRealismOptions> = 
       strength: finiteOption(options.colorBleed?.strength, DEFAULT_SCENE_REALISM.colorBleed.strength, 0, 1, 'colorBleed.strength'),
       radius: Math.round(finiteOption(options.colorBleed?.radius, DEFAULT_SCENE_REALISM.colorBleed.radius, 0, 32, 'colorBleed.radius')),
     },
+    productRelight: {
+      strength: finiteOption(options.productRelight?.strength, DEFAULT_SCENE_REALISM.productRelight.strength, 0, 1, 'productRelight.strength'),
+      sceneTint: finiteOption(options.productRelight?.sceneTint, DEFAULT_SCENE_REALISM.productRelight.sceneTint, 0, 2, 'productRelight.sceneTint'),
+      directional: finiteOption(options.productRelight?.directional, DEFAULT_SCENE_REALISM.productRelight.directional, 0, 0.5, 'productRelight.directional'),
+      gamma: finiteOption(options.productRelight?.gamma, DEFAULT_SCENE_REALISM.productRelight.gamma, 0.5, 1.5, 'productRelight.gamma'),
+      lightWrap: finiteOption(options.productRelight?.lightWrap, DEFAULT_SCENE_REALISM.productRelight.lightWrap, 0, 0.5, 'productRelight.lightWrap'),
+    },
+    backgroundTextureBlend: finiteOption(options.backgroundTextureBlend, DEFAULT_SCENE_REALISM.backgroundTextureBlend, 0, 1, 'backgroundTextureBlend'),
+    edgeFeather: Math.round(finiteOption(options.edgeFeather, DEFAULT_SCENE_REALISM.edgeFeather, 0, 4, 'edgeFeather')),
     scalePerspective: {
       strength: finiteOption(options.scalePerspective?.strength, DEFAULT_SCENE_REALISM.scalePerspective.strength, 0, 1, 'scalePerspective.strength'),
       skew: finiteOption(options.scalePerspective?.skew, DEFAULT_SCENE_REALISM.scalePerspective.skew, -0.5, 0.5, 'scalePerspective.skew'),
@@ -496,6 +513,47 @@ async function loadRealismOptions(productLayerPath: string): Promise<SceneRealis
   }
 }
 
+function featherProductLayer(product: Buffer, width: number, height: number, radius: number): Buffer {
+  if (radius < 1) return product
+  const pixels = width * height
+  const alpha = new Float32Array(pixels)
+  const red = new Float32Array(pixels)
+  const green = new Float32Array(pixels)
+  const blue = new Float32Array(pixels)
+  for (let pixel = 0; pixel < pixels; pixel++) {
+    const offset = pixel * 4
+    const value = product[offset + 3]! / 255
+    alpha[pixel] = value
+    red[pixel] = product[offset]! * value
+    green[pixel] = product[offset + 1]! * value
+    blue[pixel] = product[offset + 2]! * value
+  }
+  const blurredAlpha = boxBlur(alpha, width, height, radius)
+  const colorRadius = Math.max(2, radius * 2)
+  const blurredRed = boxBlur(red, width, height, colorRadius)
+  const blurredGreen = boxBlur(green, width, height, colorRadius)
+  const blurredBlue = boxBlur(blue, width, height, colorRadius)
+  const colorAlpha = boxBlur(alpha, width, height, colorRadius)
+  const result = Buffer.from(product)
+  for (let pixel = 0; pixel < pixels; pixel++) {
+    const offset = pixel * 4
+    const originalAlpha = alpha[pixel]!
+    if (originalAlpha >= 0.98) continue
+    const coverage = Math.max(0.0001, colorAlpha[pixel]!)
+    const cleanRed = blurredRed[pixel]! / coverage
+    const cleanGreen = blurredGreen[pixel]! / coverage
+    const cleanBlue = blurredBlue[pixel]! / coverage
+    const edge = originalAlpha > 0.02 && originalAlpha < 0.98
+    const outputAlpha = originalAlpha <= 0.02 ? Math.min(1, blurredAlpha[pixel]! * 0.82) : Math.min(1, blurredAlpha[pixel]!)
+    const mix = Math.min(1, Math.max(0, (blurredAlpha[pixel]! - originalAlpha) * 3 + (edge ? 0.65 : 0.35)))
+    result[offset] = Math.round(product[offset]! * (1 - mix) + cleanRed * mix)
+    result[offset + 1] = Math.round(product[offset + 1]! * (1 - mix) + cleanGreen * mix)
+    result[offset + 2] = Math.round(product[offset + 2]! * (1 - mix) + cleanBlue * mix)
+    result[offset + 3] = Math.round(outputAlpha * 255)
+  }
+  return result
+}
+
 function applySceneFusion(scene: Buffer, product: Buffer, width: number, height: number, options: SceneRealismOptions): Buffer {
   const pixels = width * height
   const alpha = new Float32Array(pixels)
@@ -528,6 +586,25 @@ function applySceneFusion(scene: Buffer, product: Buffer, width: number, height:
   if (count === 0 || right < left || bottom < top) return result
   const productMean = { r: red / count, g: green / count, b: blue / count }
   const bboxWidth = right - left + 1, bboxHeight = bottom - top + 1
+  const relightPad = Math.round(Math.min(width, height) * 0.08)
+  let sceneR = 0, sceneG = 0, sceneB = 0, sceneCount = 0
+  for (let y = Math.max(0, top - relightPad); y <= Math.min(height - 1, bottom + relightPad); y++) {
+    for (let x = Math.max(0, left - relightPad); x <= Math.min(width - 1, right + relightPad); x++) {
+      const pixel = y * width + x
+      if (alpha[pixel]! >= 0.01) continue
+      const offset = pixel * 4
+      sceneR += scene[offset]!
+      sceneG += scene[offset + 1]!
+      sceneB += scene[offset + 2]!
+      sceneCount++
+    }
+  }
+  const sceneMean = sceneCount > 0 ? [sceneR / sceneCount, sceneG / sceneCount, sceneB / sceneCount] : [240, 230, 215]
+  const sceneAverage = (sceneMean[0]! + sceneMean[1]! + sceneMean[2]!) / 3
+  const sceneChroma = sceneMean.map((value) => value / Math.max(1, sceneAverage))
+  const relightBlur = options.productRelight.strength > 0
+    ? boxBlur(alpha, width, height, Math.max(2, Math.round(Math.min(width, height) * 0.006)))
+    : null
   const ground = bottom + options.contactShadow.offsetY * height
   const shadowX = (left + right) / 2 + options.contactShadow.offsetX * width
   const perspective = options.scalePerspective.strength
@@ -535,28 +612,48 @@ function applySceneFusion(scene: Buffer, product: Buffer, width: number, height:
   const shadowRy = Math.max(1, bboxHeight * (0.032 + 0.028 * perspective) + height * options.contactShadow.blur * 0.32)
   const aoBlur = options.ambientOcclusion.radius > 0 ? boxBlur(alpha, width, height, options.ambientOcclusion.radius) : null
   const bleedBlur = options.colorBleed.radius > 0 ? boxBlur(alpha, width, height, options.colorBleed.radius) : null
+  const shapeShadowBlur = options.contactShadow.opacity > 0
+    ? boxBlur(alpha, width, height, Math.max(2, Math.round(Math.min(width, height) * 0.005)))
+    : null
+  const shapeShadowX = Math.round(options.contactShadow.offsetX * width * 0.35)
+  const shapeShadowY = Math.round(options.contactShadow.offsetY * height * 0.6)
   for (let pixel = 0; pixel < pixels; pixel++) {
     const offset = pixel * 4
     const productAlpha = alpha[pixel]!
-    if (productAlpha >= 1) {
-      // Opaque product RGB and alpha remain byte-for-byte identical to the layer.
-      for (let channel = 0; channel < 4; channel++) result[offset + channel] = product[offset + channel]!
-      continue
-    }
     if (productAlpha > 0) {
+      const x = pixel % width, y = Math.floor(pixel / width)
       const sceneAlpha = scene[offset + 3]! / 255
       const outAlpha = productAlpha + sceneAlpha * (1 - productAlpha)
-      for (let channel = 0; channel < 3; channel++) result[offset + channel] = Math.round((product[offset + channel]! * productAlpha + scene[offset + channel]! * sceneAlpha * (1 - productAlpha)) / Math.max(1e-9, outAlpha))
+      const strength = options.productRelight.strength
+      const nx = (x - left) / Math.max(1, bboxWidth - 1)
+      const ny = (y - top) / Math.max(1, bboxHeight - 1)
+      const directional = 1 + strength * (0.1 - options.productRelight.directional * nx - options.productRelight.directional * 0.7 * ny)
+      const edgeInside = relightBlur ? Math.max(0, productAlpha - relightBlur[pixel]!) : 0
+      const wrap = Math.min(options.productRelight.lightWrap, edgeInside * 0.55)
+      for (let channel = 0; channel < 3; channel++) {
+        const original = product[offset + channel]!
+        const tint = 1 + strength * (sceneChroma[channel]! - 1) * options.productRelight.sceneTint
+        const toned = Math.pow(Math.max(0, original) / 255, options.productRelight.gamma) * 255
+        const relit = Math.max(0, Math.min(255, toned * tint * directional))
+        const wrapped = relit * (1 - wrap) + scene[offset + channel]! * wrap
+        const relitProduct = original * (1 - strength) + wrapped * strength
+        result[offset + channel] = Math.round((relitProduct * productAlpha + scene[offset + channel]! * sceneAlpha * (1 - productAlpha)) / Math.max(1e-9, outAlpha))
+      }
       result[offset + 3] = Math.round(outAlpha * 255)
       continue
     }
     const x = pixel % width, y = Math.floor(pixel / width)
     let light = 0
+    if (shapeShadowBlur) {
+      const shadowPixelY = Math.max(0, Math.min(height - 1, y - shapeShadowY))
+      const shadowPixelX = Math.max(0, Math.min(width - 1, x - shapeShadowX))
+      light -= options.contactShadow.opacity * 0.7 * shapeShadowBlur[shadowPixelY * width + shadowPixelX]!
+    }
     if (options.contactShadow.opacity > 0) {
       const dx = (x - shadowX) / Math.max(1, shadowRx)
       const dy = (y - ground) / Math.max(1, shadowRy)
       const skewedX = dx + options.scalePerspective.skew * dy * perspective
-      if (skewedX ** 2 + dy ** 2 < 6) light -= options.contactShadow.opacity * Math.exp(-1.65 * (skewedX ** 2 + dy ** 2))
+      if (skewedX ** 2 + dy ** 2 < 6) light -= options.contactShadow.opacity * 0.8 * Math.exp(-1.65 * (skewedX ** 2 + dy ** 2))
     }
     const ao = aoBlur ? Math.max(0, aoBlur[pixel]! - productAlpha) * options.ambientOcclusion.strength * 0.32 : 0
     light -= Math.min(0.3, ao)
@@ -571,11 +668,13 @@ function applySceneFusion(scene: Buffer, product: Buffer, width: number, height:
   return result
 }
 
-export async function compositeProductLayer(input: { scenePath: string; productLayerPath: string; outputPath: string; realism?: DeepPartial<SceneRealismOptions> | undefined }): Promise<void> {
+export async function compositeProductLayer(input: { scenePath: string; cleanScenePath?: string | undefined; productLayerPath: string; outputPath: string; realism?: DeepPartial<SceneRealismOptions> | undefined }): Promise<void> {
   let sceneBytes: Buffer
   let productBytes: Buffer
+  let cleanSceneBytes: Buffer | undefined
   try {
     ;[sceneBytes, productBytes] = await Promise.all([readFile(input.scenePath), readFile(input.productLayerPath)])
+    if (input.cleanScenePath) cleanSceneBytes = await readFile(input.cleanScenePath)
   } catch (error) {
     throw new Error('Cannot composite product layer: ' + (error instanceof Error ? error.message : String(error)))
   }
@@ -588,6 +687,66 @@ export async function compositeProductLayer(input: { scenePath: string; productL
     sharp(sceneBytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
     sharp(productBytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true }),
   ])
-  const fused = applySceneFusion(scenePixels.data, productPixels.data, sceneMeta.width, sceneMeta.height, options)
+  let backgroundPixels = scenePixels.data
+  if (cleanSceneBytes) {
+    const cleanPixels = await sharp(cleanSceneBytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    if (cleanPixels.info.width !== sceneMeta.width || cleanPixels.info.height !== sceneMeta.height) {
+      throw new Error('Cannot composite product layer: clean scene and product layer dimensions must match')
+    }
+    const alpha = new Float32Array(sceneMeta.width * sceneMeta.height)
+    for (let pixel = 0; pixel < alpha.length; pixel++) alpha[pixel] = productPixels.data[pixel * 4 + 3]! / 255
+    const cleanupRadius = Math.max(2, Math.round(Math.min(sceneMeta.width, sceneMeta.height) * 0.012))
+    const expandedAlpha = boxBlur(alpha, sceneMeta.width, sceneMeta.height, cleanupRadius)
+    backgroundPixels = Buffer.from(scenePixels.data)
+    let offsetCount = 0
+    let offsetR = 0
+    let offsetG = 0
+    let offsetB = 0
+    for (let pixel = 0; pixel < alpha.length; pixel++) {
+      if (alpha[pixel]! >= 0.01) continue
+      const offset = pixel * 4
+      const r = scenePixels.data[offset]!
+      const g = scenePixels.data[offset + 1]!
+      const b = scenePixels.data[offset + 2]!
+      const minChannel = Math.min(r, g, b)
+      const chroma = Math.max(r, g, b) - minChannel
+      if (minChannel >= 225 && chroma <= 48) continue
+      offsetR += r - cleanPixels.data[offset]!
+      offsetG += g - cleanPixels.data[offset + 1]!
+      offsetB += b - cleanPixels.data[offset + 2]!
+      offsetCount++
+    }
+    const colorOffset = offsetCount > 0 ? [offsetR / offsetCount, offsetG / offsetCount, offsetB / offsetCount] : [0, 0, 0]
+    for (let pixel = 0; pixel < alpha.length; pixel++) {
+      if (expandedAlpha[pixel]! <= 0) continue
+      const offset = pixel * 4
+      const r = scenePixels.data[offset]!
+      const g = scenePixels.data[offset + 1]!
+      const b = scenePixels.data[offset + 2]!
+      const minChannel = Math.min(r, g, b)
+      const chroma = Math.max(r, g, b) - minChannel
+      const brightnessWeight = Math.max(0, Math.min(1, (minChannel - 220) / 25))
+      const chromaWeight = Math.max(0, Math.min(1, (60 - chroma) / 30))
+      const ghostWeight = brightnessWeight * chromaWeight
+      if (ghostWeight <= 0) continue
+      const cleanup = Math.max(alpha[pixel]!, Math.min(1, expandedAlpha[pixel]! / 0.02)) * ghostWeight
+      for (let channel = 0; channel < 3; channel++) {
+        const replacement = Math.max(0, Math.min(255, cleanPixels.data[offset + channel]! + colorOffset[channel]!))
+        backgroundPixels[offset + channel] = Math.round(scenePixels.data[offset + channel]! * (1 - cleanup) + replacement * cleanup)
+      }
+    }
+    if (options.enabled && options.backgroundTextureBlend > 0) {
+      const blend = options.backgroundTextureBlend
+      for (let offset = 0; offset < backgroundPixels.length; offset += 4) {
+        for (let channel = 0; channel < 3; channel++) {
+          backgroundPixels[offset + channel] = Math.round(backgroundPixels[offset + channel]! * (1 - blend) + cleanPixels.data[offset + channel]! * blend)
+        }
+      }
+    }
+  }
+  const fusedProduct = options.enabled && options.edgeFeather > 0 && options.productRelight.strength > 0
+    ? featherProductLayer(productPixels.data, sceneMeta.width, sceneMeta.height, options.edgeFeather)
+    : productPixels.data
+  const fused = applySceneFusion(backgroundPixels, fusedProduct, sceneMeta.width, sceneMeta.height, options)
   await sharp(fused, { raw: { width: sceneMeta.width, height: sceneMeta.height, channels: 4 } }).png().toFile(input.outputPath)
 }
